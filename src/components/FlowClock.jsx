@@ -8,12 +8,12 @@ const RATE_KB = { minimumFractionDigits: 1, maximumFractionDigits: 1 };
 export function FlowClock({ timeStr = '', className = '' }) {
   const m = typeof timeStr === 'string' ? timeStr.match(/^(\d{2}):(\d{2}):(\d{2})\s*(.*)$/) : null;
   if (!m) {
-    return <time className={`num ${className}`}>{timeStr || '--:--:-- IST'}</time>;
+    return <time className={`num ${className}`}>{timeStr || '--:--:--'}</time>;
   }
   const hh = Number(m[1]);
   const mm = Number(m[2]);
   const ss = Number(m[3]);
-  const tz = m[4] || 'IST';
+  const tz = m[4];
 
   return (
     <NumberFlowGroup>

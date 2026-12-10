@@ -35,17 +35,29 @@ function readFileAsBase64(file) {
 export function useSwarmTelemetry() {
   const [snapshot, setSnapshot] = useState(null);
   const [bannerError, setBannerError] = useState('');
+  const [needsAccessToken, setNeedsAccessToken] = useState(false);
 
   useEffect(() => {
+    if (needsAccessToken) return;
     let active = true;
     let es = null;
     let retryTimer = null;
 
     const hydrateFullSnapshot = () => {
       fetch('/api/snapshot')
-        .then((r) => r.json())
+        .then((r) => {
+          if (r.status === 401) {
+            if (active) {
+              setSnapshot(null);
+              setNeedsAccessToken(true);
+            }
+            return null;
+          }
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
         .then((data) => {
-          if (active) setSnapshot((prev) => mergeIncomingSnapshot(prev, data));
+          if (active && data) setSnapshot((prev) => mergeIncomingSnapshot(prev, data));
         })
         .catch(() => {
           if (active) setBannerError('Connecting to Swarm Cockpit telemetry server…');
@@ -74,6 +86,7 @@ export function useSwarmTelemetry() {
       es.onerror = () => {
         es.close();
         if (active) {
+          hydrateFullSnapshot();
           retryTimer = setTimeout(connect, 2000);
         }
       };
@@ -86,7 +99,7 @@ export function useSwarmTelemetry() {
       if (es) es.close();
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, []);
+  }, [needsAccessToken]);
 
   const postJson = useCallback(async (url, payload) => {
     const res = await fetch(url, {
@@ -94,6 +107,11 @@ export function useSwarmTelemetry() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
+    if (res.status === 401) {
+      setSnapshot(null);
+      setNeedsAccessToken(true);
+      throw new Error('Access token required');
+    }
     const data = await res.json();
     if (!res.ok || data.ok === false) {
       const msg = data.error || `HTTP ${res.status}`;
@@ -119,6 +137,7 @@ export function useSwarmTelemetry() {
   return {
     snapshot,
     bannerError,
+    needsAccessToken,
     setBannerError,
     sendAction,
     sendCommand,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { motion } from 'motion/react';
-import { PALETTE, SPRING_SNAPPY } from '../lib/format';
+import { formatLocalHourMinute, PALETTE, SPRING_SNAPPY } from '../lib/format';
 
 const PlasmaProgress3D = lazy(() =>
   import('./three/PlasmaProgress3D').then((m) => ({ default: m.PlasmaProgress3D }))
@@ -15,7 +15,7 @@ export const PROGRESS_MODES = [
 
 const VU_CELLS = 36;
 
-function formatProjectedIST(secondsFromNow) {
+function formatProjectedLocalTime(secondsFromNow) {
   if (!Number.isFinite(secondsFromNow) || secondsFromNow <= 0 || secondsFromNow >= 8640000) {
     return 'awaiting speed';
   }
@@ -23,10 +23,7 @@ function formatProjectedIST(secondsFromNow) {
   const m = Math.floor((secondsFromNow % 3600) / 60);
   const dur = h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`; // taste-skill-ignore
   const arrival = new Date(Date.now() + secondsFromNow * 1000);
-  const ist = new Date(arrival.getTime() + (330 + arrival.getTimezoneOffset()) * 60000);
-  const hh = String(ist.getHours()).padStart(2, '0'); // taste-skill-ignore
-  const mm = String(ist.getMinutes()).padStart(2, '0'); // taste-skill-ignore
-  return `in ${dur} (~${hh}:${mm} IST)`;
+  return `in ${dur} (~${formatLocalHourMinute(arrival)})`;
 }
 
 function DnaBarcodeBar({ pieces, files = [], progress = 0, heightClass = 'h-[42px]' }) {
@@ -131,7 +128,7 @@ function DnaBarcodeBar({ pieces, files = [], progress = 0, heightClass = 'h-[42p
     <div className={`relative w-full overflow-hidden rounded-lg bg-ground ${heightClass}`}>
       <canvas
         ref={canvasRef}
-        aria-label="37,738-piece chromatic DNA barcode spectrum with live arriving sparks"
+        aria-label={`DNA barcode for ${(pieces?.total ?? 0).toLocaleString()} torrent pieces`}
         className="block h-full w-full"
       />
       <motion.div
@@ -191,7 +188,7 @@ function VuMilestoneBar({
               } else if (totalSize > 0 && dlSpeedBytes > 0) {
                 const remBytes = (targetFrac - clamped) * totalSize;
                 const secs = remBytes / dlSpeedBytes;
-                onHoverInfo(`Milestone ${pctLabel} projected ${formatProjectedIST(secs)}`);
+                onHoverInfo(`Milestone ${pctLabel} projected ${formatProjectedLocalTime(secs)}`);
               } else {
                 onHoverInfo(`Milestone ${pctLabel} pending active swarm rate`);
               }

@@ -3,6 +3,7 @@
 import readline from 'node:readline';
 
 const COCKPIT_BASE = process.env.COCKPIT_URL || 'http://127.0.0.1:4777';
+const COCKPIT_HEADERS = process.env.COCKPIT_TOKEN ? { Authorization: `Bearer ${process.env.COCKPIT_TOKEN}` } : {};
 
 const TOOLS = [
   {
@@ -78,7 +79,10 @@ const TOOLS = [
 ];
 
 async function cockpitGet(path) {
-  const r = await fetch(`${COCKPIT_BASE}${path}`, { signal: AbortSignal.timeout(4000) });
+  const r = await fetch(`${COCKPIT_BASE}${path}`, {
+    headers: COCKPIT_HEADERS,
+    signal: AbortSignal.timeout(4000)
+  });
   if (!r.ok) throw new Error(`Cockpit HTTP ${r.status}`);
   return await r.json();
 }
@@ -86,7 +90,7 @@ async function cockpitGet(path) {
 async function cockpitPost(path, body) {
   const r = await fetch(`${COCKPIT_BASE}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...COCKPIT_HEADERS, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(8000)
   });

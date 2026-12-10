@@ -14,7 +14,7 @@ import { SwarmInspectorDrawer } from './components/SwarmInspectorDrawer';
 import { MobileCompanion } from './components/MobileCompanion';
 import { HorizonProgressLine } from './components/HorizonProgressLine';
 import { TransferProgressBar, PROGRESS_MODES } from './components/TransferProgressBar';
-import { formatBytes, formatRate, formatEtaWithIST, EASE_OUT, SPRING_SNAPPY } from './lib/format';
+import { formatBytes, formatRate, formatEtaWithLocalTime, EASE_OUT, SPRING_SNAPPY } from './lib/format';
 import {
   loadCockpitPrefs,
   saveCockpitPrefs,
@@ -31,6 +31,7 @@ export default function App() {
   const {
     snapshot,
     bannerError,
+    needsAccessToken,
     setBannerError,
     sendAction,
     sendCommand,
@@ -245,6 +246,18 @@ export default function App() {
     }
   }, [snapshot, alertsEnabled]);
 
+  if (needsAccessToken) {
+    return (
+      <main className="grid min-h-screen place-items-center bg-ground p-4 text-ink">
+        <form method="get" action={isMobileRoute ? '/mobile' : '/'} className="flex w-full max-w-sm flex-col gap-3 rounded-xl bg-surface p-5">
+          <label htmlFor="access-token" className="text-lg font-medium">Enter access token</label>
+          <input id="access-token" name="token" type="password" autoComplete="current-password" required className="rounded-lg border border-control bg-raised px-3 py-2" />
+          <button type="submit" className="rounded-lg bg-ink px-3 py-2 font-medium text-ground">Continue</button>
+        </form>
+      </main>
+    );
+  }
+
   if (isMobileRoute) {
     return (
       <MotionConfig reducedMotion="user">
@@ -265,7 +278,8 @@ export default function App() {
   const qbitUpMbps = ((snapshot?.transfer?.upSpeed || 0) * 8) / 1e6;
 
   const nmOn = Boolean(snapshot?.netMerge?.active);
-  const dualLinkAvailable = Boolean(snapshot?.netMerge?.dualLinkAvailable || (eth && hot));
+  const netMergeAvailable = snapshot?.netMergeAvailable !== false;
+  const dualLinkAvailable = netMergeAvailable && Boolean(snapshot?.netMerge?.dualLinkAvailable || (eth && hot));
   const dualLinkActive = Boolean(snapshot?.netMerge?.dualLinkActive ?? (nmOn && dualLinkAvailable));
   const showDualConduit = dualLinkActive || dualLinkAvailable;
 
@@ -298,9 +312,10 @@ export default function App() {
       ? `qBittorrent local API unreachable: ${snapshot.error || 'Verify qBittorrent is running on port 18080'}`
       : '');
 
-  const cmdPlaceholder = showDualConduit
-    ? "Paste magnet:?, ask 'why slow?', or set rule ('when fg-02.bin finishes pause hotspot') [Ctrl+K]"
-    : "Paste magnet:?, ask 'why slow?', or set rule ('when fg-02.bin finishes pause torrent') [Ctrl+K]";
+  const largestFile = snapshot?.files?.reduce((largest, file) => !largest || file.size > largest.size ? file : largest, null);
+  const ruleTarget = largestFile?.shortName || 'torrent';
+  const ruleAction = showDualConduit ? 'hotspot' : 'torrent';
+  const cmdPlaceholder = `Paste magnet:?, ask 'why slow?', or set rule ('when ${ruleTarget} finishes pause ${ruleAction}') [Ctrl+K]`;
 
   const handleCommandSubmit = async (e) => {
     e.preventDefault();
@@ -468,7 +483,7 @@ export default function App() {
               </motion.button>
             ) : (
               <span
-                title="Only 1 network adapter detected. Connect Wi-Fi or USB hotspot to enable dual-link bonding."
+                title={netMergeAvailable ? 'Connect Wi-Fi or USB hotspot to enable dual-link bonding.' : 'net-merge is unavailable'}
                 className="inline-flex h-[36px] items-center gap-1.5 rounded-full bg-raised px-3.5 text-[13px] font-medium text-muted"
               >
                 <Cable size={14} strokeWidth={1.75} className="text-lime" />
@@ -490,7 +505,7 @@ export default function App() {
             </motion.button>
 
             <FlowClock
-              timeStr={snapshot?.time || '--:--:-- IST'}
+              timeStr={snapshot?.time || '--:--:--'}
               className="pl-1 text-[14px] text-muted"
             />
           </div>
@@ -499,6 +514,7 @@ export default function App() {
         <PhoneDrawer
           open={phoneOpen}
           endpoints={snapshot?.companionEndpoints || []}
+          tokenRequired={snapshot?.tokenRequired}
           onOpenMobileView={() => navigateRoute(true)}
         />
 
@@ -749,7 +765,7 @@ export default function App() {
               <span className="num truncate text-[13px] text-faint">
                 {progressHover ||
                   (activeTorrent
-                    ? `${formatBytes(doneBytes)} / ${formatBytes(activeTorrent.size)}, ${formatEtaWithIST(activeTorrent.eta)}`
+                    ? `${formatBytes(doneBytes)} / ${formatBytes(activeTorrent.size)}, ${formatEtaWithLocalTime(activeTorrent.eta)}`
                     : '0 B / 0 B')}
               </span>
             </div>

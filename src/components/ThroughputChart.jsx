@@ -273,7 +273,7 @@ export function ThroughputChart({
                 className="num inline-flex items-center gap-1.5 rounded-full bg-raised px-2.5 py-0.5"
               >
                 <i className={`inline-block h-1.5 w-1.5 rounded-full ${dotCls}`} />
-                <span className="text-faint">{ev.time.replace(' IST', '')}</span>
+                <span className="text-faint">{ev.time}</span>
                 <span className="truncate max-w-[210px] text-ink">{ev.title}</span>
               </span>
             );

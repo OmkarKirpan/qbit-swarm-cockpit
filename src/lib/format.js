@@ -12,15 +12,14 @@ export function formatRate(bytesPerSec) {
   return `${(bytesPerSec / 1024).toFixed(1)} KiB/s`;
 }
 
-function resolveLocalTzTag(d) {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
-    const raw = parts.find((p) => p.type === 'timeZoneName')?.value || '';
-    if ((raw === 'GMT+5:30' || raw === 'UTC+5:30') && d.getTimezoneOffset() === -330) return 'IST';
-    return raw || 'LOCAL';
-  } catch {
-    return d.getTimezoneOffset() === -330 ? 'IST' : 'LOCAL';
-  }
+export function formatLocalHourMinute(date) {
+  const locale = date.getTimezoneOffset() === -330 ? 'en-IN' : undefined;
+  return new Intl.DateTimeFormat(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'short'
+  }).format(date);
 }
 
 export function formatEtaWithLocalTime(etaSeconds, short = false) {
@@ -30,12 +29,8 @@ export function formatEtaWithLocalTime(etaSeconds, short = false) {
   const dur = h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
   if (short) return `${dur} left`;
   const arrival = new Date(Date.now() + etaSeconds * 1000);
-  const hh = String(arrival.getHours()).padStart(2, '0');
-  const mm = String(arrival.getMinutes()).padStart(2, '0');
-  return `${dur} (ETA ${hh}:${mm} ${resolveLocalTzTag(arrival)})`;
+  return `${dur} (ETA ${formatLocalHourMinute(arrival)})`;
 }
-
-export const formatEtaWithIST = formatEtaWithLocalTime;
 
 export const PALETTE = {
   ground: '#000000',

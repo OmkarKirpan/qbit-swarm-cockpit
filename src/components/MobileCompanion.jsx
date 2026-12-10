@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import NumberFlow, { NumberFlowGroup, continuous } from '@number-flow/react';
 import { Wifi, WifiOff, RefreshCw, Play, Pause, Zap, Power, Monitor, Send, Box, Layers, Sun, Download } from 'lucide-react';
-import { PALETTE, formatBytes, formatRate, formatEtaWithIST, EASE_OUT, SPRING_SNAPPY } from '../lib/format';
+import { PALETTE, formatBytes, formatRate, formatEtaWithLocalTime, EASE_OUT, SPRING_SNAPPY } from '../lib/format';
 import { FlowClock, FlowRate } from './FlowClock';
 import { HorizonProgressLine } from './HorizonProgressLine';
 import { TransferProgressBar, PROGRESS_MODES } from './TransferProgressBar';
@@ -211,7 +211,7 @@ export function MobileCompanion({
   const qbitUpMbps = ((snapshot?.transfer?.upSpeed || 0) * 8) / 1e6;
 
   const nmOn = Boolean(snapshot?.netMerge?.active);
-  const dualLinkAvailable = Boolean(snapshot?.netMerge?.dualLinkAvailable || (eth && hot));
+  const dualLinkAvailable = snapshot?.netMergeAvailable !== false && Boolean(snapshot?.netMerge?.dualLinkAvailable || (eth && hot));
   const dualLinkActive = Boolean(snapshot?.netMerge?.dualLinkActive ?? (nmOn && dualLinkAvailable));
   const showDual = dualLinkActive || dualLinkAvailable;
 
@@ -268,7 +268,7 @@ export function MobileCompanion({
             <rect x="12" y="12" width="9" height="9" rx="2.5" fill="#f06277" />
           </svg>
           <h1 className="whitespace-nowrap text-[16px] font-semibold tracking-[-0.02em]">Swarm Remote</h1>
-          <FlowClock timeStr={snapshot?.time || '--:--:-- IST'} className="whitespace-nowrap text-[12px] text-faint" />
+          <FlowClock timeStr={snapshot?.time || '--:--:--'} className="whitespace-nowrap text-[12px] text-faint" />
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -377,7 +377,7 @@ export function MobileCompanion({
                 <span className="text-[13px] text-muted">%</span>
               </div>
               <span className="num truncate text-[13px] text-faint">
-                {active ? formatEtaWithIST(active.eta, true) : 'calculating window'}
+                {active ? formatEtaWithLocalTime(active.eta, true) : 'calculating window'}
               </span>
             </div>
           </div>

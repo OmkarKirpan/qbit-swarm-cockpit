@@ -1,7 +1,8 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { createReadStream, existsSync } from 'node:fs';
+import { accessSync, constants, createReadStream, statSync } from 'node:fs';
 import crypto from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -18,12 +19,69 @@ const QBIT_BASE = (process.env.QBIT_URL || 'http://127.0.0.1:18080').replace(/\/
 const QBIT_USER = process.env.QBIT_USER || 'admin';
 const QBIT_PASS = process.env.QBIT_PASS || '';
 const WIN_DEFAULT_NET_MERGE = 'C:\\Program Files\\net-merge\\net-merge.exe';
-const NET_MERGE_BIN =
-  process.env.NET_MERGE_BIN ||
-  (process.platform === 'win32' && existsSync(WIN_DEFAULT_NET_MERGE)
-    ? WIN_DEFAULT_NET_MERGE
-    : 'net-merge');
-const STATE_FILE = path.join(__dirname, 'cockpit-state.json');
+const NET_MERGE_BIN = findNetMerge();
+const COCKPIT_TOKEN = process.env.COCKPIT_TOKEN || '';
+const TOKEN_DIGEST = COCKPIT_TOKEN ? tokenDigest(COCKPIT_TOKEN) : null;
+const TRUSTED_HOSTS = (process.env.TRUSTED_HOSTS || '').split(',').map(host => host.trim().toLowerCase()).filter(Boolean);
+const ALLOWED_NETWORKS = parseAllowedNetworks(process.env.ALLOWED_NETWORKS);
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname);
+const STATE_FILE = path.join(DATA_DIR, 'cockpit-state.json');
+const PATH_MAP = (process.env.PATH_MAP || '').split(';').flatMap(entry => {
+  const separator = entry.indexOf('=');
+  const from = separator > 0 ? entry.slice(0, separator).trim() : '';
+  const to = separator > 0 ? entry.slice(separator + 1).trim() : '';
+  return from && to ? [[from, to]] : [];
+});
+const NON_WINDOWS_SIGNATURE = 'unavailable (non-Windows)';
+
+function findNetMerge() {
+  const win = process.platform === 'win32';
+  const override = process.env.NET_MERGE_BIN;
+  const name = override || 'net-merge';
+  const isPath = name.includes('/') || (win && (name.includes('\\') || path.isAbsolute(name)));
+  const names = win && !path.extname(name) ? [`${name}.exe`, name] : [name];
+  const candidates = isPath
+    ? names.map(file => path.resolve(file))
+    : (process.env.PATH || '').split(path.delimiter).filter(Boolean)
+      .flatMap(dir => names.map(file => path.resolve(dir.replace(/^"(.*)"$/, '$1'), file)));
+  if (!override && win) candidates.unshift(WIN_DEFAULT_NET_MERGE);
+  for (const candidate of candidates) {
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, win ? constants.F_OK : constants.X_OK);
+      return candidate;
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return null;
+}
+
+function runNetMerge(args) {
+  if (!NET_MERGE_BIN) return Promise.reject(new Error('net-merge is unavailable'));
+  return execFileAsync(NET_MERGE_BIN, args, { timeout: 2500, windowsHide: true });
+}
+
+function mapTorrentPath(diskPath) {
+  for (const [from, to] of PATH_MAP) {
+    const windows = /^[a-z]:|^\\\\/i.test(from);
+    const normalize = windows ? value => value.replace(/\\/g, '/').toLowerCase() : value => value;
+    const prefix = normalize(from).replace(/\/+$/, '');
+    const input = normalize(diskPath);
+    if (input === prefix || input.startsWith(`${prefix}/`)) {
+      const suffix = diskPath.slice(prefix.length);
+      return path.join(to, windows ? suffix.replace(/\\/g, '/') : suffix);
+    }
+  }
+  return diskPath;
+}
+
+function torrentFilePath(torrent, file) {
+  const savePath = torrent.save_path || '';
+  if (!PATH_MAP.length || !savePath) return path.join(savePath, ...file.name.split('/'));
+  return path.normalize(mapTorrentPath(`${savePath.replace(/[\\/]+$/, '')}/${file.name}`));
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -238,14 +296,9 @@ let pendingChartEvent = null;
 const copilotLog = [];
 
 function resolveLocalTzTag(d = new Date()) {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
-    const raw = parts.find((p) => p.type === 'timeZoneName')?.value || '';
-    if ((raw === 'GMT+5:30' || raw === 'UTC+5:30') && d.getTimezoneOffset() === -330) return 'IST';
-    return raw || 'LOCAL';
-  } catch {
-    return d.getTimezoneOffset() === -330 ? 'IST' : 'LOCAL';
-  }
+  const locale = d.getTimezoneOffset() === -330 ? 'en-IN' : undefined;
+  return new Intl.DateTimeFormat(locale, { timeZoneName: 'short' }).formatToParts(d)
+    .find(p => p.type === 'timeZoneName')?.value || '';
 }
 
 function nowLocalTime() {
@@ -253,15 +306,13 @@ function nowLocalTime() {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss} ${resolveLocalTzTag(d)}`;
+  return `${hh}:${mm}:${ss} ${resolveLocalTzTag(d)}`.trimEnd();
 }
-
-const nowIST = nowLocalTime;
 
 function pushLog(kind, title, detail) {
   const entry = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    time: nowIST(),
+    time: nowLocalTime(),
     kind,
     title,
     detail
@@ -391,8 +442,25 @@ function getCompanionEndpoints() {
   return endpoints;
 }
 
+function parseAllowedNetworks(value) {
+  if (value === undefined) return null;
+  const networks = new BlockList();
+  for (const cidr of value.split(',').map(entry => entry.trim()).filter(Boolean)) {
+    const [address, prefix, extra] = cidr.split('/');
+    const family = isIP(address);
+    if (!family || !/^\d+$/.test(prefix || '') || extra !== undefined || Number(prefix) > (family === 4 ? 32 : 128)) {
+      throw new Error(`Invalid ALLOWED_NETWORKS CIDR: ${cidr}`);
+    }
+    networks.addSubnet(address, Number(prefix), family === 4 ? 'ipv4' : 'ipv6');
+  }
+  return networks;
+}
+
 function isAllowedClientIp(remoteAddress = '') {
-  const ip = remoteAddress.replace(/^::ffff:/, '').toLowerCase();
+  const ip = remoteAddress.replace(/^::ffff:(?=\d+\.)/i, '').toLowerCase();
+  const family = isIP(ip);
+  if (!family) return false;
+  if (ALLOWED_NETWORKS) return ALLOWED_NETWORKS.check(ip, family === 4 ? 'ipv4' : 'ipv6');
   if (ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.')) return true;
   if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
   const p = ip.split('.').map(Number);
@@ -419,6 +487,9 @@ function isAllowedHostHeader(hostHeader = '') {
   const host = extractHostname(hostHeader);
   if (!host) return false;
   if (host === 'localhost') return true;
+  if (TRUSTED_HOSTS.some(pattern => pattern.startsWith('*.')
+    ? host.endsWith(pattern.slice(1))
+    : host === pattern)) return true;
   return isAllowedClientIp(host);
 }
 
@@ -437,6 +508,26 @@ function isAllowedMutationRequest(req) {
     }
   }
   return true;
+}
+
+function tokenDigest(token) {
+  return crypto.createHash('sha256').update(token).digest();
+}
+
+function matchesCockpitToken(token) {
+  return typeof token === 'string' && crypto.timingSafeEqual(TOKEN_DIGEST, tokenDigest(token));
+}
+
+function isAuthenticated(req) {
+  const bearer = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if (matchesCockpitToken(bearer)) return true;
+  const cookie = (req.headers.cookie || '').split(';').map(part => part.trim())
+    .find(part => part.startsWith('cockpit_token='));
+  try {
+    return cookie ? matchesCockpitToken(decodeURIComponent(cookie.slice('cockpit_token='.length))) : false;
+  } catch {
+    return false;
+  }
 }
 
 function buildQbitHeaders(extra = {}) {
@@ -542,12 +633,13 @@ async function ensureGeoIpEnabled() {
 }
 
 async function getDetectedNetMergeAdapters() {
+  if (!NET_MERGE_BIN) return [];
   const now = Date.now();
   if (now - cachedDetectedAdapters.ts < 5000) {
     return cachedDetectedAdapters.list;
   }
   try {
-    const { stdout } = await execFileAsync(NET_MERGE_BIN, ['list'], { timeout: 2500, windowsHide: true });
+    const { stdout } = await runNetMerge(['list']);
     const list = [];
     for (const rawLine of stdout.split(/\r?\n/)) {
       const line = rawLine.trim();
@@ -574,11 +666,27 @@ async function getDetectedNetMergeAdapters() {
 
 async function getNetMergeStatus() {
   const detectedAdapters = await getDetectedNetMergeAdapters();
-  const primaryLink = detectedAdapters[0] || { name: 'Ethernet', v4: '', v6: '', isPhone: false, lane: 'ethernet' };
+  const primaryLink = detectedAdapters[0] || {
+    name: NET_MERGE_BIN || process.platform === 'win32' ? 'Ethernet' : 'qBittorrent',
+    v4: '', v6: '', isPhone: false, lane: 'ethernet'
+  };
   const dualLinkAvailable = detectedAdapters.length >= 2;
+  const inactiveStatus = {
+    active: false,
+    dualLinkAvailable,
+    dualLinkActive: false,
+    detectedAdapters,
+    primaryLink,
+    header: 'net-merge unavailable',
+    ipv6Line: '',
+    adapters: [],
+    totalDownMbps: 0,
+    totalUpMbps: 0
+  };
+  if (!NET_MERGE_BIN) return inactiveStatus;
 
   try {
-    const { stdout } = await execFileAsync(NET_MERGE_BIN, ['status'], { timeout: 2500, windowsHide: true });
+    const { stdout } = await runNetMerge(['status']);
     const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     const active = lines[0] ? lines[0].includes('net-merge is ON') : false;
     const header = lines[0] || 'net-merge status unavailable';
@@ -626,18 +734,7 @@ async function getNetMergeStatus() {
       totalUpMbps
     };
   } catch (err) {
-    return {
-      active: false,
-      dualLinkAvailable,
-      dualLinkActive: false,
-      detectedAdapters,
-      primaryLink,
-      header: `net-merge unreachable: ${err.message}`,
-      ipv6Line: '',
-      adapters: [],
-      totalDownMbps: 0,
-      totalUpMbps: 0
-    };
+    return { ...inactiveStatus, header: `net-merge unreachable: ${err.message}` };
   }
 }
 
@@ -719,7 +816,7 @@ async function pumpMd5Queue() {
         expectedMd5: job.expectedMd5,
         actualMd5,
         match,
-        verifiedAt: nowIST()
+        verifiedAt: nowLocalTime()
       };
       await savePersistentState();
       if (match) {
@@ -754,14 +851,15 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
   if (!md5Files.length) return statusByIndex;
 
   // Map normalized disk path -> file object
+  const diskPathKey = process.platform === 'win32' ? value => value.toLowerCase() : value => value;
   const fileByDiskPath = new Map();
   for (const f of files) {
-    const dp = path.normalize(path.join(torrent.save_path || '', ...f.name.split('/'))).toLowerCase();
+    const dp = diskPathKey(torrentFilePath(torrent, f));
     fileByDiskPath.set(dp, f);
   }
 
   for (const mf of md5Files) {
-    const mfDiskPath = path.join(torrent.save_path || '', ...mf.name.split('/'));
+    const mfDiskPath = torrentFilePath(torrent, mf);
     try {
       const raw = await fs.readFile(mfDiskPath, 'utf8');
       const mfDir = path.dirname(mfDiskPath);
@@ -773,7 +871,7 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
         const expectedMd5 = m[1].toLowerCase();
         const relTarget = m[2].trim().replace(/\\/g, '/');
         const resolved = path.normalize(path.resolve(mfDir, ...relTarget.split('/')));
-        const targetFile = fileByDiskPath.get(resolved.toLowerCase());
+        const targetFile = fileByDiskPath.get(diskPathKey(resolved));
         if (!targetFile) continue;
 
         if (targetFile.progress < 1) {
@@ -784,7 +882,7 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
           continue;
         }
 
-        const legacyKey = `${resolved.toLowerCase()}|${targetFile.size}`;
+        const legacyKey = `${diskPathKey(resolved)}|${targetFile.size}`;
         const st = await fs.stat(resolved).catch(() => null);
         const cacheKey = st ? `${legacyKey}|${Math.floor(st.mtimeMs)}` : legacyKey;
         if (!md5AuditCache[cacheKey] && md5AuditCache[legacyKey]) {
@@ -848,7 +946,7 @@ function averageHistoryBucket(points) {
     if (p.event) pinnedEvent = p.event;
   }
   const res = {
-    t: points[points.length - 1]?.t || nowIST(),
+    t: points[points.length - 1]?.t || nowLocalTime(),
     ethDownMbps: Number((eth / n).toFixed(2)),
     hotDownMbps: Number((hot / n).toFixed(2)),
     qbitDownMbps: Number((qd / n).toFixed(2)),
@@ -909,19 +1007,22 @@ async function computeExeCryptoAudit(cacheKey, fullDiskPath) {
   auditingFilesInFlight.add(cacheKey);
   try {
     const sha256 = await computeFileSha256(fullDiskPath);
-    let sigStatus = 'Unknown';
+    let sigStatus = NON_WINDOWS_SIGNATURE;
     let signer = '';
-    try {
-      const escaped = fullDiskPath.replace(/'/g, "''");
-      const ps = `$s = Get-AuthenticodeSignature -LiteralPath '${escaped}'; [pscustomobject]@{ Status = [string]$s.Status; Signer = [string]$s.SignerCertificate.Subject } | ConvertTo-Json -Compress`;
-      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 5000, windowsHide: true });
-      if (stdout && stdout.trim()) {
-        const parsed = JSON.parse(stdout.trim());
-        sigStatus = parsed.Status || 'Unknown';
-        signer = parsed.Signer || '';
+    if (process.platform === 'win32') {
+      sigStatus = 'Unknown';
+      try {
+        const escaped = fullDiskPath.replace(/'/g, "''");
+        const ps = `$s = Get-AuthenticodeSignature -LiteralPath '${escaped}'; [pscustomobject]@{ Status = [string]$s.Status; Signer = [string]$s.SignerCertificate.Subject } | ConvertTo-Json -Compress`;
+        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 5000, windowsHide: true });
+        if (stdout && stdout.trim()) {
+          const parsed = JSON.parse(stdout.trim());
+          sigStatus = parsed.Status || 'Unknown';
+          signer = parsed.Signer || '';
+        }
+      } catch {
+        sigStatus = 'Unverified';
       }
-    } catch {
-      sigStatus = 'Unverified';
     }
     cryptoAuditCache[cacheKey] = { sha256, sigStatus, signer };
     await savePersistentState();
@@ -935,7 +1036,6 @@ async function computeExeCryptoAudit(cacheKey, fullDiskPath) {
 async function inspectTorrentSecurity(torrent, files) {
   if (!torrent || !Array.isArray(files)) return [];
   const findings = [];
-  const isConsoleTag = /\b(XSX|Xbox\s*Series|PS5|PlayStation\s*5)\b/i.test(torrent.name);
 
   for (const f of files) {
     const base = path.basename(f.name);
@@ -944,10 +1044,10 @@ async function inspectTorrentSecurity(torrent, files) {
     const isBinary = ['.exe', '.msi', '.dll'].includes(ext);
     if (!isScript && !isBinary) continue;
 
-    const fullDiskPath = path.join(torrent.save_path || '', ...f.name.split('/'));
+    const fullDiskPath = torrentFilePath(torrent, f);
     let preview = null;
     let sha256 = null;
-    let sigStatus = null;
+    let sigStatus = process.platform === 'win32' ? null : NON_WINDOWS_SIGNATURE;
     let signer = null;
     let verdict = isScript ? 'Script file inside torrent payload' : 'Executable binary inside torrent payload';
 
@@ -956,10 +1056,13 @@ async function inspectTorrentSecurity(torrent, files) {
         const st = await fs.stat(fullDiskPath);
         if (st.isFile() && st.size <= 200 * 1024 * 1024) {
           const cacheKey = `${fullDiskPath}|${st.size}|${Math.floor(st.mtimeMs)}`;
-          if (cryptoAuditCache[cacheKey]) {
-            sha256 = cryptoAuditCache[cacheKey].sha256;
-            sigStatus = cryptoAuditCache[cacheKey].sigStatus;
-            signer = cryptoAuditCache[cacheKey].signer;
+          const cached = cryptoAuditCache[cacheKey];
+          if (cached && (process.platform !== 'win32' || cached.sigStatus !== NON_WINDOWS_SIGNATURE)) {
+            sha256 = cached.sha256;
+            if (process.platform === 'win32') {
+              sigStatus = cached.sigStatus;
+              signer = cached.signer;
+            }
           } else {
             // Trigger one-shot background SHA-256 + Authenticode audit without blocking 1Hz loop
             computeExeCryptoAudit(cacheKey, fullDiskPath);
@@ -985,11 +1088,7 @@ async function inspectTorrentSecurity(torrent, files) {
         const cnMatch = (signer || '').match(/CN=([^,]+)/);
         verdict = `Authenticode signed (${cnMatch ? cnMatch[1] : signer || 'Valid'})`;
       } else if (sigStatus === 'NotSigned') {
-        verdict = isConsoleTag
-          ? 'Unsigned Windows .exe inside console-tagged ("XSX") torrent; check SHA-256 on VirusTotal before running'
-          : 'Unsigned Windows executable (NotSigned); check SHA-256 on VirusTotal';
-      } else if (isConsoleTag) {
-        verdict = 'Windows .exe inside console-tagged ("XSX") torrent; computing SHA-256 signature';
+        verdict = 'Unsigned Windows executable inside torrent; check SHA-256 on VirusTotal before running';
       }
     }
 
@@ -998,7 +1097,7 @@ async function inspectTorrentSecurity(torrent, files) {
       fileName: base,
       size: f.size,
       priority: f.priority,
-      level: (verdict.includes('HIGH RISK') || sigStatus === 'NotSigned' || isConsoleTag) ? 'warn' : 'info',
+      level: (verdict.includes('HIGH RISK') || sigStatus === 'NotSigned') ? 'warn' : 'info',
       verdict,
       preview,
       sha256,
@@ -1113,7 +1212,7 @@ async function pullPublicTrackers(hash, sourceId = selectedTrackerSource, option
   cachedTrackers.ts = 0;
 
   lastTrackerSync = {
-    time: nowIST(),
+    time: nowLocalTime(),
     sourceId: def.id,
     sourceLabel: def.shortLabel || def.label,
     cadence: def.cadence,
@@ -1218,7 +1317,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
     const hotspotUsedGiB = hotspotSessionBytes / (1024 ** 3);
     if (hotspotCapGiB > 0 && hotspotUsedGiB >= hotspotCapGiB && netMerge.active && !hotspotCapTriggered) {
       hotspotCapTriggered = true;
-      await execFileAsync(NET_MERGE_BIN, ['off'], { timeout: 2500, windowsHide: true }).catch(() => {});
+      await runNetMerge(['off']).catch(() => {});
       pushLog(
         'autopilot',
         `Hotspot data cap reached (${hotspotCapGiB} GiB)`,
@@ -1357,7 +1456,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
       }
       trackers = cachedTrackers.list;
 
-      const savePath = activeTorrent.save_path || '';
+      const savePath = mapTorrentPath(activeTorrent.save_path || '');
       if (savePath && (cachedDriveStats.path !== savePath || now - cachedDriveStats.ts > 4000)) {
         try {
           const stfs = await fs.statfs(savePath);
@@ -1390,7 +1489,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
 
     if (shouldRecordHistory) {
       const point = {
-        t: nowIST(),
+        t: nowLocalTime(),
         ethDownMbps: ethAdapter ? ethAdapter.downMbps : Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
         hotDownMbps: hotAdapter ? hotAdapter.downMbps : 0,
         qbitDownMbps: Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
@@ -1432,7 +1531,9 @@ async function runCollectSnapshot(shouldRecordHistory) {
     const endpoints = getCompanionEndpoints();
 
     latestSnapshot = {
-      time: nowIST(),
+      time: nowLocalTime(),
+      netMergeAvailable: Boolean(NET_MERGE_BIN),
+      tokenRequired: Boolean(COCKPIT_TOKEN),
       autopilotEnabled,
       qbitOnline: true,
       companionEndpoints: endpoints,
@@ -1550,7 +1651,9 @@ async function runCollectSnapshot(shouldRecordHistory) {
   } catch (err) {
     const endpoints = getCompanionEndpoints();
     latestSnapshot = {
-      time: nowIST(),
+      time: nowLocalTime(),
+      netMergeAvailable: Boolean(NET_MERGE_BIN),
+      tokenRequired: Boolean(COCKPIT_TOKEN),
       autopilotEnabled,
       qbitOnline: false,
       companionEndpoints: endpoints,
@@ -1646,7 +1749,7 @@ async function evaluateAutomationRules() {
 
   let changed = false;
   for (const rule of automationRules) {
-    if (rule.triggered) continue;
+    if (rule.triggered || (!NET_MERGE_BIN && rule.action === 'pause_netmerge')) continue;
 
     let fire = false;
     let reason = '';
@@ -1684,7 +1787,7 @@ async function evaluateAutomationRules() {
       rule.triggered = rule.kind !== 'speed_below'; // speed_below can re-arm
       changed = true;
       if (rule.action === 'pause_netmerge') {
-        await execFileAsync(NET_MERGE_BIN, ['off'], { timeout: 2500, windowsHide: true }).catch(() => {});
+        await runNetMerge(['off']).catch(() => {});
         pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Paused net-merge dual-link.`);
       } else if (rule.action === 'pause_torrent' && targetTorrent) {
         await qbitPost('/api/v2/torrents/stop', { hashes: targetTorrent.hash }).catch(() => qbitPost('/api/v2/torrents/pause', { hashes: targetTorrent.hash }));
@@ -1824,6 +1927,7 @@ async function executeNaturalCommand(rawText) {
   if (/\b(when|if|after)\b/.test(lower) || (/\bhotspot\b/.test(lower) && /\b(at|cap|quota)\b/.test(lower) && /\b(gb|gib)\b/.test(lower))) {
     const gibMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:gb|gib)/);
     if (/\b(hotspot|wifi|mobile)\b/.test(lower) && gibMatch) {
+      if (!NET_MERGE_BIN) throw new Error('net-merge is unavailable');
       const val = Number(gibMatch[1]);
       hotspotCapGiB = val;
       hotspotCapTriggered = false;
@@ -1832,8 +1936,9 @@ async function executeNaturalCommand(rawText) {
     }
 
     const fileMatch = (snap.files || []).find(f => lower.includes(f.shortName.toLowerCase()));
-    if (fileMatch && /\b(finish|done|complete|100)\b/.test(lower)) {
+    if (fileMatch && /\b(finish(?:es)?|done|complete(?:s)?|100)\b/.test(lower)) {
       const pauseTorrent = /\bpause\s+torrent\b/.test(lower);
+      if (!pauseTorrent && !NET_MERGE_BIN) throw new Error('net-merge is unavailable');
       const rule = {
         id: `rule-${Date.now()}`,
         kind: 'file_done',
@@ -1848,7 +1953,7 @@ async function executeNaturalCommand(rawText) {
       return pushLog('autopilot', 'Armed file-completion trigger', rule.label);
     }
 
-    if (/\b(torrent|download)\b/.test(lower) && /\b(finish|done|complete)\b/.test(lower)) {
+    if (/\b(torrent|download)\b/.test(lower) && /\b(finish(?:es)?|done|complete(?:s)?)\b/.test(lower)) {
       const wantHotspot = /\b(hotspot|bonding|merge)\b/.test(lower) && Boolean(snap.netMerge?.dualLinkAvailable || snap.netMerge?.active);
       const rule = {
         id: `rule-${Date.now()}`,
@@ -1885,13 +1990,15 @@ async function executeNaturalCommand(rawText) {
     const pctMatch = lower.match(/(\d+(?:\.\d+)?)\s*%/);
     if (pctMatch && /\bpause\b/.test(lower)) {
       const thresh = Number(pctMatch[1]);
+      const pauseHotspot = /\b(hotspot|bonding|merge)\b/.test(lower);
+      if (pauseHotspot && !NET_MERGE_BIN) throw new Error('net-merge is unavailable');
       const rule = {
         id: `rule-${Date.now()}`,
         kind: 'progress_pct',
         torrentHash: active?.hash || selectedHash || '',
         threshold: thresh,
-        action: /\bhotspot|bonding|merge\b/.test(lower) ? 'pause_netmerge' : 'pause_torrent',
-        label: `At ${thresh}% completion -> ${/\bhotspot|bonding|merge\b/.test(lower) ? 'pause hotspot' : 'pause torrent'}`,
+        action: pauseHotspot ? 'pause_netmerge' : 'pause_torrent',
+        label: `At ${thresh}% completion -> ${pauseHotspot ? 'pause hotspot' : 'pause torrent'}`,
         triggered: false
       };
       automationRules.push(rule);
@@ -1976,7 +2083,7 @@ async function executeNaturalCommand(rawText) {
     });
     const canBond = Boolean(snap.netMerge?.dualLinkAvailable);
     if (canBond) {
-      await execFileAsync(NET_MERGE_BIN, ['on'], { timeout: 2500, windowsHide: true }).catch(() => {});
+      await runNetMerge(['on']).catch(() => {});
     }
     let trackerMsg = '';
     if (active) {
@@ -1993,19 +2100,19 @@ async function executeNaturalCommand(rawText) {
   // 7. Hotspot speed limit
   if (/\b(hotspot|wifi|wi-fi|phone)\b/.test(lower) && /\b(cap|limit|unlimit|uncap)\b/.test(lower)) {
     if (/\b(unlimit|uncap|0|off|remove)\b/.test(lower)) {
-      await execFileAsync(NET_MERGE_BIN, ['limit', 'Wi-Fi', 'unlimited'], { timeout: 2500, windowsHide: true });
+      await runNetMerge(['limit', 'Wi-Fi', 'unlimited']);
       return pushLog('command', 'Removed hotspot bandwidth cap', 'Set net-merge Wi-Fi hotspot rate limit to unlimited.');
     }
     const m = lower.match(/(\d+(?:\.\d+)?)/);
     const mbps = m ? Number(m[1]) : 20;
-    await execFileAsync(NET_MERGE_BIN, ['limit', 'Wi-Fi', String(mbps)], { timeout: 2500, windowsHide: true });
+    await runNetMerge(['limit', 'Wi-Fi', String(mbps)]);
     return pushLog('command', `Capped Wi-Fi hotspot to ${mbps} Mbit/s`, `Executed: net-merge limit "Wi-Fi" ${mbps}.`);
   }
 
   // 8. Toggle net-merge
   if (/\b(bonding|net-?merge|merge)\b/.test(lower) && /\b(on|off|pause|resume|enable|disable|start|stop)\b/.test(lower)) {
     const turnOff = /\b(off|pause|disable|stop)\b/.test(lower);
-    await execFileAsync(NET_MERGE_BIN, [turnOff ? 'off' : 'on'], { timeout: 2500, windowsHide: true });
+    await runNetMerge([turnOff ? 'off' : 'on']);
     return pushLog('command', `net-merge turned ${turnOff ? 'OFF' : 'ON'}`, `Multi-adapter merging is now ${turnOff ? 'paused' : 'active'}.`);
   }
 
@@ -2200,14 +2307,45 @@ async function sendJson(req, res, code, obj) {
 const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.mjs', '.json', '.webmanifest', '.svg']);
 
 const server = http.createServer(async (req, res) => {
-  if (!isAllowedClientIp(req.socket.remoteAddress)) {
+  const forwardedIp = TRUST_PROXY ? req.headers['x-forwarded-for']?.split(',')[0].trim() : undefined;
+  if (!isAllowedClientIp(forwardedIp ?? req.socket.remoteAddress)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-    return res.end('Forbidden: Swarm Cockpit only accepts localhost, private LAN/Hotspot, and Tailscale connections.');
+    return res.end('Forbidden: Client IP is outside the allowed networks.');
   }
 
   if (!isAllowedHostHeader(req.headers.host || '')) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Forbidden: Invalid Host header.');
+  }
+
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    res.writeHead(400);
+    return res.end('Bad Request');
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/health') {
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  if (COCKPIT_TOKEN) {
+    const page = url.pathname.replace(/\/+$/, '') || '/';
+    if (req.method === 'GET' && (page === '/' || page === '/mobile') && url.searchParams.has('token')) {
+      const headers = { Location: page, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
+      if (matchesCockpitToken(url.searchParams.get('token'))) {
+        const secure = TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https';
+        headers['Set-Cookie'] = `cockpit_token=${encodeURIComponent(COCKPIT_TOKEN)}; Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+      }
+      res.writeHead(303, headers);
+      return res.end();
+    }
+
+    if ((url.pathname === '/api' || url.pathname.startsWith('/api/')) && !isAuthenticated(req)) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return sendJson(req, res, 401, { ok: false, error: 'Access token required' });
+    }
   }
 
   if (req.method === 'POST' && !isAllowedMutationRequest(req)) {
@@ -2216,7 +2354,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   lastClientActivityMs = Date.now();
-  const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+
+  if (req.method === 'GET' && url.pathname === '/api/pairing') {
+    const mobilePath = COCKPIT_TOKEN ? `/mobile?token=${encodeURIComponent(COCKPIT_TOKEN)}` : '/mobile';
+    return sendJson(req, res, 200, { mobilePath });
+  }
 
   if (req.method === 'GET' && url.pathname === '/api/snapshot') {
     const snap = latestSnapshot || await collectSnapshot();
@@ -2288,6 +2430,7 @@ const server = http.createServer(async (req, res) => {
         await savePersistentState();
         pushLog('autopilot', `Autopilot ${autopilotEnabled ? 'armed' : 'disarmed'}`, autopilotEnabled ? 'Monitoring ACK headroom, stalled slots, and rules.' : 'Manual mode.');
       } else if (type === 'setHotspotCap') {
+        if (!NET_MERGE_BIN) throw new Error('net-merge is unavailable');
         hotspotCapGiB = Math.max(0, Number(body.capGiB || 0));
         hotspotCapTriggered = false;
         await savePersistentState();
@@ -2342,6 +2485,7 @@ const server = http.createServer(async (req, res) => {
         });
         pushLog('command', `Bound interface: ${body.interfaceName || 'Any interface'}`, 'Updated qBittorrent network binding.');
       } else if (type === 'toggleNetMerge') {
+        if (!NET_MERGE_BIN) throw new Error('net-merge is unavailable');
         const adapters = await getDetectedNetMergeAdapters();
         if (body.enable && adapters.length < 2) {
           pushLog(
@@ -2350,7 +2494,7 @@ const server = http.createServer(async (req, res) => {
             `Only ${adapters[0]?.name || '1 adapter'} is currently connected. Connect Wi-Fi or USB hotspot first to enable dual-link bonding.`
           );
         } else {
-          await execFileAsync(NET_MERGE_BIN, [body.enable ? 'on' : 'off'], { timeout: 2500, windowsHide: true });
+          await runNetMerge([body.enable ? 'on' : 'off']);
           pushLog('command', `net-merge ${body.enable ? 'enabled' : 'paused'}`, 'Toggled multi-link merging.');
         }
       } else if (type === 'torrentControl') {
@@ -2425,6 +2569,7 @@ const server = http.createServer(async (req, res) => {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
       'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
     };
+    if (COCKPIT_TOKEN && ext === '.html') headers['Referrer-Policy'] = 'no-referrer';
     if (content.length > 1024 && COMPRESSIBLE_EXTS.has(ext) && acceptsGzip(req)) {
       const gz = await gzipAsync(content);
       headers['Content-Encoding'] = 'gzip';
@@ -2440,6 +2585,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+await fs.mkdir(DATA_DIR, { recursive: true });
 await loadPersistentState();
 await ensureGeoIpEnabled();
 pushLog('system', 'Swarm Cockpit v3 online', 'GeoIP compass sectors, native Hotspot GiB guard, live tracker injector, SHA-256/Authenticode + MD5 verifier, and Tailscale phone bridge armed.');
@@ -2448,6 +2594,7 @@ setTimeout(runTelemetryLoop, 1000);
 
 // Listen on 0.0.0.0 with strict localhost + private LAN/Hotspot + Tailscale IP & Host/Origin guard
 server.listen(PORT, '0.0.0.0', () => {
+  if (!COCKPIT_TOKEN) console.warn('Swarm Cockpit is listening on all interfaces without COCKPIT_TOKEN.');
   const eps = getCompanionEndpoints().map(e => `${e.label}: ${e.url}`).join(' | ');
   console.log(`Swarm Cockpit v3 running on http://127.0.0.1:${PORT}${eps ? ` (${eps})` : ''}`);
 });
