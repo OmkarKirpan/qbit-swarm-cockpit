@@ -8,12 +8,14 @@
   <Support>https://github.com/OmkarKirpan/qbit-swarm-cockpit/issues</Support>
   <Project>https://github.com/OmkarKirpan/qbit-swarm-cockpit</Project>
   <TemplateURL>https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/unraid/qbit-swarm-cockpit.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/public/icon.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/docs/icon-256.png</Icon>
   <Overview>Live qBittorrent telemetry, integrity checks, and a mobile companion.</Overview>
   <Category>Downloaders: Tools:Utilities</Category>
   <WebUI>http://[IP]:[PORT:4777]/</WebUI>
   <Config Name="Web UI port" Target="4777" Default="4777" Mode="tcp" Description="Host port for the cockpit UI." Type="Port" Display="always" Required="true" Mask="false">4777</Config>
-  <Config Name="Persistent data" Target="/data" Default="/mnt/user/appdata/qbit-swarm-cockpit" Mode="rw" Description="State directory writable by UID 1000." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/qbit-swarm-cockpit</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID the cockpit runs as (Unraid default: 99, nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID the cockpit runs as (Unraid default: 100, users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Persistent data" Target="/data" Default="/mnt/user/appdata/qbit-swarm-cockpit" Mode="rw" Description="Cockpit state. Ownership is set to PUID:PGID on start." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/qbit-swarm-cockpit</Config>
   <Config Name="Downloads" Target="/downloads" Default="" Mode="ro" Description="qBittorrent downloads for integrity checks." Type="Path" Display="always" Required="false" Mask="false"></Config>
   <Config Name="qBittorrent URL" Target="QBIT_URL" Default="" Mode="" Description="Reachable qBittorrent WebUI URL, such as http://192.168.1.10:8080." Type="Variable" Display="always" Required="true" Mask="false"></Config>
   <Config Name="qBittorrent username" Target="QBIT_USER" Default="admin" Mode="" Description="qBittorrent WebUI username." Type="Variable" Display="always" Required="false" Mask="false">admin</Config>

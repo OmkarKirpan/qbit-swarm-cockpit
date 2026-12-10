@@ -87,8 +87,9 @@ QBIT_PASS=your-qbittorrent-password
 PUBLIC_URL=http://192.168.1.10:4777
 HOME_LOCATION=DE
 TZ=Europe/Berlin
+PUID=1000
+PGID=1000
 EOF
-mkdir -p cockpit-data && sudo chown 1000:1000 cockpit-data
 docker compose up -d
 ```
 
@@ -98,17 +99,28 @@ Then open `http://<docker-host>:4777` and enter your token.
 <summary>Setup notes: downloads path, first qBittorrent login, existing qBittorrent</summary>
 
 - **Downloads:** replace `/path/to/downloads` in `docker-compose.yml` with your downloads folder. Both services mount it at `/downloads`; the cockpit gets it read-only.
-- **State folder:** the cockpit runs as UID 1000, so `cockpit-data` must be writable by that user (the `chown` above).
+- **User and group:** the cockpit runs as `PUID`:`PGID` (default `1000:1000`) and fixes the ownership of its own `cockpit-data` folder on start. Use the same IDs as qBittorrent so it can read your downloads.
 - **Token required:** Compose refuses to start without `COCKPIT_TOKEN`.
 - **Fresh qBittorrent:** read the temporary WebUI password with `docker compose logs qbittorrent`, change it at `http://127.0.0.1:8080` on the Docker host, and put it in `QBIT_PASS`.
+- **qBittorrent behind a VPN?** See [Behind a gluetun VPN](#behind-a-gluetun-vpn) below.
 - **Already run qBittorrent?** Drop the `qbittorrent` service and set `QBIT_URL` to your instance (for example `http://192.168.1.10:8080`). Mount your downloads in the cockpit at the same path qBittorrent reports, or translate paths with `PATH_MAP`.
 - **Phone pairing:** set `PUBLIC_URL` to the address your phone uses. Inside Docker the cockpit can only see its container IP.
 
 </details>
 
+### Behind a gluetun VPN
+
+If qBittorrent runs inside [gluetun](https://github.com/qdm12/gluetun) (`network_mode: "service:gluetun"`), point the cockpit at **gluetun**, not at qBittorrent: `QBIT_URL=http://gluetun:8080`. The cockpit itself stays off the VPN. [`docker-compose.gluetun.example.yml`](docker-compose.gluetun.example.yml) has the full stack:
+
+```sh
+curl -o docker-compose.yml https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/docker-compose.gluetun.example.yml
+# add VPN_SERVICE_PROVIDER and your VPN keys to .env, then:
+docker compose up -d
+```
+
 ### Unraid
 
-Copy [`unraid/qbit-swarm-cockpit.xml`](unraid/qbit-swarm-cockpit.xml) to `/boot/config/plugins/dockerMan/templates-user/`, then pick it under **Docker → Add Container → Template**.
+Copy [`unraid/qbit-swarm-cockpit.xml`](unraid/qbit-swarm-cockpit.xml) to `/boot/config/plugins/dockerMan/templates-user/`, then pick it under **Docker → Add Container → Template**. It defaults to Unraid's usual `PUID=99` and `PGID=100` (nobody:users).
 
 ## ✨ Features
 
@@ -140,6 +152,7 @@ Everything is set with environment variables.
 | `TRUST_PROXY` | Unset | `1` to take the client IP from the right-most `X-Forwarded-For` entry (only when the direct peer is itself allowed) and honour `X-Forwarded-Proto: https`. |
 | `PATH_MAP` | Unset | Translate qBittorrent paths to cockpit paths, first match wins: `/downloads=/data/downloads;D:\torrents=/mnt/t`. |
 | `DATA_DIR` | `/data` in Docker, `~/.qbit-swarm-cockpit` via npm | Where `cockpit-state.json` is kept. From a git clone it defaults to the repo folder. |
+| `PUID` / `PGID` | `1000` / `1000` | Docker only: user and group the cockpit runs as. Match qBittorrent's so it can read your downloads (Unraid: `99` / `100`). |
 | `PORT` | `4777` | HTTP port. |
 | `TZ` | System timezone | Timezone for server timestamps. |
 | `NET_MERGE_BIN` | Auto-detected | Windows only: path to `net-merge`. When missing, the cockpit runs in single-link mode. |
