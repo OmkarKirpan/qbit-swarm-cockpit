@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { motion } from 'motion/react';
 import { Globe, Box, Layers, Radio, RefreshCw, Play, Pause, Sparkles, LocateFixed } from 'lucide-react';
 import { PALETTE, formatRate, SPRING_SNAPPY } from '../lib/format';
+import { formatHomeCoords } from '../lib/geo3d';
 
 const SwarmGlobe3D = lazy(() =>
   import('./three/SwarmGlobe3D').then((m) => ({ default: m.SwarmGlobe3D }))
@@ -9,6 +10,7 @@ const SwarmGlobe3D = lazy(() =>
 
 export function CompassRadar({
   snapshot,
+  home,
   onAction,
   mode = '3d',
   onModeChange,
@@ -154,7 +156,7 @@ export function CompassRadar({
       ctx.fillText('NW · Europe (NL, DE, GB)', 14, 22);
 
       ctx.fillStyle = PALETTE.lime;
-      const neText = 'NE · Asia & India (IN, SG, MY)';
+      const neText = 'NE · Asia (JP, SG, IN)';
       ctx.fillText(neText, width - 14 - ctx.measureText(neText).width, 22);
 
       ctx.fillStyle = PALETTE.amber;
@@ -335,7 +337,7 @@ export function CompassRadar({
         .slice(0, 5)
         .map((c) => `${c.code} ${((c.dlSpeed * 8) / 1e6).toFixed(1)}M (${c.count})`)
         .join(', ')}`
-    : '450-peer directional plot across Asia/IN, Europe, Americas, and Oceania';
+    : '450-peer directional plot across Asia, Europe, Americas, and Oceania';
 
   const handleBoostTrackers = async () => {
     setInjecting(true);
@@ -462,7 +464,7 @@ export function CompassRadar({
             <motion.button
               type="button"
               whileTap={{ scale: 0.97 }}
-              title="Recenter 3D camera over India receiver station [R]"
+              title={`Recenter 3D camera over ${home.name} receiver station [R]`}
               onClick={() => setLocalResetSeq((n) => n + 1)}
               className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full bg-raised px-3 text-[13px] font-medium text-ink hover:bg-active"
             >
@@ -477,7 +479,7 @@ export function CompassRadar({
         <div className="flex flex-wrap items-center gap-3.5">
           {effectiveColorMode === 'region' ? (
             <>
-              <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-lime" />Asia &amp; India</span>
+              <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-lime" />Asia</span>
               <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-cyan" />Europe</span>
               <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-amber" />Americas</span>
               <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-coral" />Oceania &amp; MEA</span>
@@ -491,7 +493,7 @@ export function CompassRadar({
         </div>
         {mode === '3d' && (
           <span className="text-[12px] text-faint">
-            India {dualLinkActive ? 'dual-link hub' : `${primaryLinkName} station`} (20.6°N, 79.0°E)
+            {home.name} {dualLinkActive ? 'dual-link hub' : `${primaryLinkName} station`} ({formatHomeCoords(home)})
           </span>
         )}
       </div>
@@ -507,6 +509,7 @@ export function CompassRadar({
           >
             <SwarmGlobe3D
               snapshot={snapshot}
+              home={home}
               colorMode={effectiveColorMode}
               dualLinkActive={dualLinkActive}
               primaryLinkName={primaryLinkName}

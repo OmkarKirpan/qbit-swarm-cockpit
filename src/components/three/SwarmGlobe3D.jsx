@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { feature } from 'topojson-client';
 import countries110m from 'world-atlas/countries-110m.json';
 import { PALETTE, formatRate } from '../../lib/format';
-import { INDIA_HUB, ISO_NUM_TO_ALPHA2, peerLatLon } from '../../lib/geo3d';
+import { formatHomeCoords, ISO_NUM_TO_ALPHA2, peerLatLon } from '../../lib/geo3d';
 
 const MAX_PEERS = 900;
 const MAX_ARCS = 96;
@@ -60,8 +60,17 @@ function escapeHtml(s = '') {
     .replace(/"/g, '&quot;');
 }
 
+function homePointOfView({ lat, lon }) {
+  return {
+    lat: Math.max(-45, Math.min(45, Math.round(lat + 2))),
+    lng: Math.round(lon - 27),
+    altitude: 1.92
+  };
+}
+
 export function SwarmGlobe3D({
   snapshot,
+  home,
   colorMode = 'region',
   dualLinkActive = false,
   primaryLinkName = 'Ethernet',
@@ -79,18 +88,18 @@ export function SwarmGlobe3D({
     points: new Map(), // peerKey -> persistent point object
     arcs: new Map(),   // peerKey -> persistent arc object
     ethRing: {
-      id: 'india-eth',
-      lat: INDIA_HUB.lat,
-      lng: INDIA_HUB.lon,
+      id: 'home-eth',
+      lat: home.lat,
+      lng: home.lon,
       colorFn: (t) => `rgba(198, 242, 78, ${Math.max(0, 1 - t).toFixed(3)})`,
       maxR: 6.2,
       speed: 2.1,
       period: 1200
     },
     hotRing: {
-      id: 'india-hot',
-      lat: INDIA_HUB.lat,
-      lng: INDIA_HUB.lon,
+      id: 'home-hot',
+      lat: home.lat,
+      lng: home.lon,
       colorFn: (t) => `rgba(56, 189, 248, ${Math.max(0, 1 - t).toFixed(3)})`,
       maxR: 8.4,
       speed: 2.5,
@@ -113,11 +122,13 @@ export function SwarmGlobe3D({
     lockedKey: null,
     hoveredPeer: null,
     countryStats: new Map(),
+    home,
     colorMode,
     dualLinkActive,
     primaryLinkName
   });
 
+  stateRef.current.home = home;
   stateRef.current.colorMode = colorMode;
   stateRef.current.dualLinkActive = dualLinkActive;
   stateRef.current.primaryLinkName = primaryLinkName;
@@ -166,26 +177,26 @@ export function SwarmGlobe3D({
       .polygonsData(WORLD_POLYGONS)
       .polygonsTransitionDuration(0)
       .polygonAltitude((feat) => {
-        if (feat.iso2 === 'IN') return 0.01;
+        if (feat.iso2 === stateRef.current.home.code) return 0.01;
         const st = stateRef.current.countryStats.get(feat.iso2);
         return st && st.dlSpeed > 0 ? 0.009 : 0.005;
       })
       .polygonCapColor((feat) => {
-        if (feat.iso2 === 'IN') return '#222f0e';
+        if (feat.iso2 === stateRef.current.home.code) return '#222f0e';
         const st = stateRef.current.countryStats.get(feat.iso2);
         if (!st) return '#141414';
         return getCountryTint(st.region, st.topLane, stateRef.current.colorMode, st.dlSpeed > 0);
       })
       .polygonSideColor(() => '#0b0b0b')
-      .polygonStrokeColor((feat) => (feat.iso2 === 'IN' ? PALETTE.lime : '#282828'))
+      .polygonStrokeColor((feat) => (feat.iso2 === stateRef.current.home.code ? PALETTE.lime : '#282828'))
       .polygonLabel((feat) => {
-        if (feat.iso2 === 'IN') {
-          const st = stateRef.current.countryStats.get('IN');
-          return `<div><strong>India · Receiver Hub (20.6°N, 79.0°E)</strong>${
+        const currentHome = stateRef.current.home;
+        const st = stateRef.current.countryStats.get(feat.iso2);
+        if (feat.iso2 === currentHome.code) {
+          return `<div><strong>${escapeHtml(currentHome.name)} · Receiver Hub (${formatHomeCoords(currentHome)})</strong>${
             st ? `<br/>${st.count} local peers · ${formatRate(st.dlSpeed)} down` : ''
           }</div>`;
         }
-        const st = stateRef.current.countryStats.get(feat.iso2);
         if (!st) return '';
         return `<div><strong>[${escapeHtml(feat.iso2)}] ${escapeHtml(feat.countryName)}</strong><br/>${st.count} peers · ${formatRate(st.dlSpeed)} down</div>`;
       })
@@ -241,7 +252,7 @@ export function SwarmGlobe3D({
       .arcsTransitionDuration(0)
       .arcLabel((d) => {
         const p = d.peer;
-        return `<div><strong style="color:${d.hex}">[${escapeHtml(p.countryCode)}] ${escapeHtml(p.country)} → India Hub</strong><br/>${escapeHtml(p.client)} · ${formatRate(p.dlSpeed)}</div>`;
+        return `<div><strong style="color:${d.hex}">[${escapeHtml(p.countryCode)}] ${escapeHtml(p.country)} → ${escapeHtml(stateRef.current.home.name)} hub</strong><br/>${escapeHtml(p.client)} · ${formatRate(p.dlSpeed)}</div>`;
       })
       .onArcHover((arc) => {
         if (!onReadoutChange || stateRef.current.lockedKey) return;
@@ -280,8 +291,6 @@ export function SwarmGlobe3D({
       .ringPropagationSpeed('speed')
       .ringRepeatPeriod('period');
 
-    globe.pointOfView({ lat: 23, lng: 52, altitude: 1.92 }, 0);
-
     const renderer = globe.renderer();
     const dom = renderer?.domElement;
     const onContextLost = (ev) => {
@@ -292,10 +301,6 @@ export function SwarmGlobe3D({
     };
     if (renderer && dom) {
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      dom.setAttribute(
-        'aria-label',
-        'Interactive globe.gl 3D planetary BitTorrent swarm map anchored on India'
-      );
       dom.addEventListener('webglcontextlost', onContextLost, false);
       dom.addEventListener('webglcontextrestored', onContextRestored, false);
     }
@@ -345,6 +350,16 @@ export function SwarmGlobe3D({
       globeRef.current = null;
     };
   }, [contextGen]);
+
+  useEffect(() => {
+    const globe = globeRef.current;
+    if (!globe) return;
+    globe.pointOfView(homePointOfView(home), 0);
+    globe.renderer()?.domElement?.setAttribute(
+      'aria-label',
+      `Interactive globe.gl 3D planetary BitTorrent swarm map anchored on ${home.name}`
+    );
+  }, [home, contextGen]);
 
   // Reconcile 1 Hz telemetry into persistent globe.gl objects without resetting animations
   useEffect(() => {
@@ -417,9 +432,9 @@ export function SwarmGlobe3D({
 
     stateRef.current.countryStats = stats;
 
-    // Only refresh country polygon materials when active-country illumination state actually changes
+    // Refresh polygon materials only when the home highlight or country illumination changes
     const polySig =
-      colorMode +
+      `${home.code ?? ''}#${colorMode}` +
       '#' +
       [...stats.entries()]
         .map(([k, v]) => `${k}:${v.dlSpeed > 0 ? 1 : 0}:${v.topLane}`)
@@ -429,7 +444,8 @@ export function SwarmGlobe3D({
       pools.lastPolySig = polySig;
       globe
         .polygonCapColor(globe.polygonCapColor())
-        .polygonAltitude(globe.polygonAltitude());
+        .polygonAltitude(globe.polygonAltitude())
+        .polygonStrokeColor(globe.polygonStrokeColor());
     }
 
     globe.pointsData(nextPoints);
@@ -447,8 +463,8 @@ export function SwarmGlobe3D({
           key,
           startLat: item.lat,
           startLng: item.lon,
-          endLat: INDIA_HUB.lat,
-          endLng: INDIA_HUB.lon,
+          endLat: home.lat,
+          endLng: home.lon,
           colors: [item.hex, PALETTE.lime],
           hex: item.hex,
           stroke,
@@ -478,6 +494,8 @@ export function SwarmGlobe3D({
       const withinGrace = now - arcObj.lastActiveMs <= ARC_GRACE_MS;
       const isLocked = key === stateRef.current.lockedKey;
       if (stillConnected && (withinGrace || isLocked)) {
+        arcObj.endLat = home.lat;
+        arcObj.endLng = home.lon;
         survivingArcs.push(arcObj);
       } else {
         pools.arcs.delete(key);
@@ -488,10 +506,12 @@ export function SwarmGlobe3D({
     const chosenArcs = survivingArcs.slice(0, MAX_ARCS);
     globe.arcsData(chosenArcs);
 
-    // Only call ringsData when ring topology actually changes — never reset ongoing pulse waves!
-    const ringSig = `${hotActive ? 1 : 0}|${lockedPoint ? `${stateRef.current.lockedKey}:${lockedPoint.lat.toFixed(2)},${lockedPoint.lng.toFixed(2)}` : 'none'}`;
+    // Only call ringsData when ring topology or the hub position changes
+    const ringSig = `${home.lat},${home.lon}|${hotActive ? 1 : 0}|${lockedPoint ? `${stateRef.current.lockedKey}:${lockedPoint.lat.toFixed(2)},${lockedPoint.lng.toFixed(2)}` : 'none'}`;
     if (ringSig !== pools.lastRingSig) {
       pools.lastRingSig = ringSig;
+      pools.ethRing.lat = pools.hotRing.lat = home.lat;
+      pools.ethRing.lng = pools.hotRing.lng = home.lon;
       const rings = [pools.ethRing];
       if (hotActive) rings.push(pools.hotRing);
       if (lockedPoint) {
@@ -505,19 +525,19 @@ export function SwarmGlobe3D({
     if (onReadoutChange && stateRef.current.lockedKey && lockedPoint) {
       onReadoutChange(formatPeerLine(lockedPoint.peer, true));
     }
-  }, [snapshot, colorMode, contextGen]);
+  }, [snapshot, home, colorMode, contextGen]);
 
   useEffect(() => {
     if (!resetSeq || !globeRef.current) return;
     const globe = globeRef.current;
     stateRef.current.lockedKey = null;
-    globe.pointOfView({ lat: 23, lng: 52, altitude: 1.92 }, 650);
+    globe.pointOfView(homePointOfView(home), 650);
     const ctrl = globe.controls();
     if (ctrl) {
       ctrl.autoRotate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     }
     if (onReadoutChange) {
-      onReadoutChange('Recentered camera over India receiver station (20.6°N, 79.0°E)');
+      onReadoutChange(`Recentered camera over ${home.name} receiver station (${formatHomeCoords(home)})`);
     }
   }, [resetSeq]);
 

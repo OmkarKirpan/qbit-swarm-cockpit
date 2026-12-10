@@ -1,7 +1,3 @@
-import * as THREE from 'three';
-
-export const INDIA_HUB = { lat: 20.59, lon: 78.96 };
-
 // ISO-2 country centroids [lat, lon] covering global BitTorrent swarms
 export const COUNTRY_COORDS = {
   IN: [20.59, 78.96],
@@ -97,8 +93,44 @@ export const ISO_NUM_TO_ALPHA2 = {
   '360': 'ID', '608': 'PH', '764': 'TH', '704': 'VN', '116': 'KH', '104': 'MM', '156': 'CN',
   '158': 'TW', '392': 'JP', '410': 'KR', '036': 'AU', '554': 'NZ', '012': 'DZ', '788': 'TN',
   '364': 'IR', '368': 'IQ', '031': 'AZ', '268': 'GE', '051': 'AM', '070': 'BA', '807': 'MK',
-  '008': 'AL', '499': 'ME', '196': 'CY'
+  '008': 'AL', '499': 'ME', '196': 'CY',
+  '004': 'AF', '024': 'AO', '044': 'BS', '064': 'BT', '068': 'BO', '072': 'BW',
+  '084': 'BZ', '090': 'SB', '096': 'BN', '108': 'BI', '120': 'CM', '140': 'CF',
+  '148': 'TD', '178': 'CG', '180': 'CD', '188': 'CR', '192': 'CU', '204': 'BJ',
+  '214': 'DO', '218': 'EC', '222': 'SV', '226': 'GQ', '231': 'ET', '232': 'ER',
+  '238': 'FK', '242': 'FJ', '260': 'TF', '262': 'DJ', '266': 'GA', '270': 'GM',
+  '275': 'PS', '288': 'GH', '304': 'GL', '320': 'GT', '324': 'GN', '328': 'GY',
+  '332': 'HT', '340': 'HN', '384': 'CI', '388': 'JM', '400': 'JO', '408': 'KP',
+  '417': 'KG', '418': 'LA', '422': 'LB', '426': 'LS', '430': 'LR', '434': 'LY',
+  '450': 'MG', '454': 'MW', '466': 'ML', '478': 'MR', '496': 'MN', '508': 'MZ',
+  '512': 'OM', '516': 'NA', '540': 'NC', '548': 'VU', '558': 'NI', '562': 'NE',
+  '591': 'PA', '598': 'PG', '600': 'PY', '624': 'GW', '626': 'TL', '630': 'PR',
+  '646': 'RW', '686': 'SN', '694': 'SL', '706': 'SO', '716': 'ZW', '728': 'SS',
+  '729': 'SD', '732': 'EH', '740': 'SR', '748': 'SZ', '760': 'SY', '762': 'TJ',
+  '768': 'TG', '780': 'TT', '795': 'TM', '800': 'UG', '834': 'TZ', '854': 'BF',
+  '887': 'YE', '894': 'ZM'
 };
+
+export function resolveHome(home) {
+  const language = globalThis.navigator?.language || 'en';
+  let code = home?.code ?? null;
+  if (!home && typeof Intl.Locale === 'function') {
+    const region = new Intl.Locale(language).maximize().region;
+    if (COUNTRY_COORDS[region]) code = region;
+  }
+
+  const [lat, lon] = Number.isFinite(home?.lat) && Number.isFinite(home?.lon)
+    ? [home.lat, home.lon]
+    : COUNTRY_COORDS[code] || [20, 0];
+  const name = code && typeof Intl.DisplayNames === 'function'
+    ? new Intl.DisplayNames([language], { type: 'region' }).of(code) || code
+    : code || 'Home';
+  return { code, lat, lon, name };
+}
+
+export function formatHomeCoords({ lat, lon }) {
+  return `${Math.abs(lat).toFixed(1)}°${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(1)}°${lon < 0 ? 'W' : 'E'}`;
+}
 
 const REGION_FALLBACK = {
   asia: [22.0, 96.0],

@@ -16,6 +16,7 @@ const FusionConduit3D = lazy(() =>
 
 export function MobileCompanion({
   snapshot,
+  home,
   bannerError,
   onAction,
   onCommand,
@@ -609,7 +610,7 @@ export function MobileCompanion({
           </div>
 
           <div className="flex flex-wrap gap-3 text-[13px] text-muted">
-            <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-lime" />Asia/IN</span>
+            <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-lime" />Asia</span>
             <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-cyan" />Europe</span>
             <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-amber" />Americas</span>
             <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2 w-2 rounded-full bg-coral" />Oceania</span>
@@ -626,6 +627,7 @@ export function MobileCompanion({
               >
                 <SwarmGlobe3D
                   snapshot={snapshot}
+                  home={home}
                   colorMode="region"
                   dualLinkActive={dualLinkActive}
                   primaryLinkName={primaryLinkName}

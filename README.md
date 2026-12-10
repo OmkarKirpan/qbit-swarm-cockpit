@@ -15,7 +15,7 @@
   </tr>
 </table>
 
-<sub>Screenshots use synthetic demo data (a Debian DVD set with fake peers).</sub>
+<sub>Screenshots use synthetic demo data (a Debian DVD set with fake peers) and `HOME_LOCATION=DE`.</sub>
 
 ## Features
 
@@ -43,6 +43,7 @@ You need Docker with Compose. Images are published for `linux/amd64` and `linux/
    QBIT_USER=admin
    QBIT_PASS=your-qbittorrent-password
    PUBLIC_URL=http://192.168.1.10:4777
+   HOME_LOCATION=DE # your country code or lat,lon
    TZ=Europe/Berlin
    EOF
    ```
@@ -77,6 +78,7 @@ You need Docker with Compose. Images are published for `linux/amd64` and `linux/
 | `QBIT_USER` / `QBIT_PASS` | `admin` / empty | qBittorrent WebUI login. Leave `QBIT_PASS` empty if qBittorrent bypasses auth for the cockpit's subnet. |
 | `COCKPIT_TOKEN` | Unset | Access token for the UI, API and live stream. Browsers get an HttpOnly cookie after entering it; API and MCP clients send `Authorization: Bearer <token>`. **Set it.** |
 | `PUBLIC_URL` | Auto-detected interface IPs | Comma-separated origins phones should use for pairing, e.g. `http://192.168.1.10:4777,https://cockpit.tail1234.ts.net`. **Needed in Docker**, where auto-detection only sees the container IP. These hostnames are trusted automatically. |
+| `HOME_LOCATION` | Browser's region when known | Receiver hub location on the globe. Use an ISO 3166-1 alpha-2 code such as `DE`, decimal coordinates such as `52.52,13.40`, or `52.52,13.40,DE` to also highlight the country. Use coordinates when the country has no built-in centroid. |
 | `TRUSTED_HOSTS` | Unset | Extra hostnames accepted in the `Host`/`Origin` check, comma-separated. Supports `*.example.com`. |
 | `ALLOWED_NETWORKS` | Loopback, private LAN, Tailscale | Comma-separated CIDRs that replace the default client allowlist. Keep `127.0.0.1/32` for the health check. |
 | `TRUST_PROXY` | Unset | `1` to take the client IP from the right-most `X-Forwarded-For` entry (only when the direct peer is itself allowed) and honour `X-Forwarded-Proto: https`. |

@@ -27,6 +27,8 @@ services:
       TZ: ${TZ:-Etc/UTC}
       # Address phones use for the /mobile QR pairing link (the container's own IP is unreachable).
       PUBLIC_URL: ${PUBLIC_URL:-http://192.168.1.10:4777}
+      # Receiver hub country code or latitude,longitude.
+      HOME_LOCATION: ${HOME_LOCATION:-}
     volumes:
       - /path/to/downloads:/downloads:ro
       - ./cockpit-data:/data

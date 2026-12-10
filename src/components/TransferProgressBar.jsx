@@ -237,14 +237,14 @@ function GeoFuelBar({
     }
     if (totalWeight <= 0) {
       return [
-        { id: 'asia', label: 'Asia & India', cls: 'bg-lime', pct: 35 },
+        { id: 'asia', label: 'Asia', cls: 'bg-lime', pct: 35 },
         { id: 'europe', label: 'Europe', cls: 'bg-cyan', pct: 30 },
         { id: 'americas', label: 'Americas', cls: 'bg-amber', pct: 25 },
         { id: 'other', label: 'Oceania & MEA', cls: 'bg-coral', pct: 10 }
       ];
     }
     return [
-      { id: 'asia', label: 'Asia & India', cls: 'bg-lime', pct: Math.max(3, Math.round((acc.asia / totalWeight) * 100)) },
+      { id: 'asia', label: 'Asia', cls: 'bg-lime', pct: Math.max(3, Math.round((acc.asia / totalWeight) * 100)) },
       { id: 'europe', label: 'Europe', cls: 'bg-cyan', pct: Math.max(3, Math.round((acc.europe / totalWeight) * 100)) },
       { id: 'americas', label: 'Americas', cls: 'bg-amber', pct: Math.max(3, Math.round((acc.americas / totalWeight) * 100)) },
       { id: 'other', label: 'Oceania & MEA', cls: 'bg-coral', pct: Math.max(3, Math.round((acc.other / totalWeight) * 100)) }

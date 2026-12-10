@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import NumberFlow, { NumberFlowGroup, continuous } from '@number-flow/react';
 import { Plus, Terminal, Bot, Wifi, Cable, QrCode, RotateCcw, Upload, Box, Layers } from 'lucide-react';
@@ -15,6 +15,7 @@ import { MobileCompanion } from './components/MobileCompanion';
 import { HorizonProgressLine } from './components/HorizonProgressLine';
 import { TransferProgressBar, PROGRESS_MODES } from './components/TransferProgressBar';
 import { formatBytes, formatRate, formatEtaWithLocalTime, EASE_OUT, SPRING_SNAPPY } from './lib/format';
+import { resolveHome } from './lib/geo3d';
 import {
   loadCockpitPrefs,
   saveCockpitPrefs,
@@ -39,6 +40,12 @@ export default function App() {
     uploadTorrent,
     addMagnet
   } = useSwarmTelemetry();
+
+  const { code: homeCode, lat: homeLat, lon: homeLon } = snapshot?.home ?? {};
+  const home = useMemo(
+    () => resolveHome(homeCode === undefined ? null : { code: homeCode, lat: homeLat, lon: homeLon }),
+    [homeCode, homeLat, homeLon]
+  );
 
   const [isMobileRoute, setIsMobileRoute] = useState(() =>
     window.location.pathname.replace(/\/+$/, '') === '/mobile'
@@ -264,6 +271,7 @@ export default function App() {
       <MotionConfig reducedMotion="user">
         <MobileCompanion
           snapshot={snapshot}
+          home={home}
           bannerError={bannerError}
           onAction={sendAction}
           onCommand={sendCommand}
@@ -831,6 +839,7 @@ export default function App() {
             <article className="flex min-w-0 flex-col gap-3 rounded-[20px] bg-surface p-5 text-ink">
               <CompassRadar
                 snapshot={snapshot}
+                home={home}
                 onAction={sendAction}
                 mode={modes.globe}
                 onModeChange={(m) => setSingleMode('globe', m)}

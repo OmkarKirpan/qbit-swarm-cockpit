@@ -35,6 +35,40 @@ const PATH_MAP = (process.env.PATH_MAP || '').split(';').flatMap(entry => {
 });
 const NON_WINDOWS_SIGNATURE = 'unavailable (non-Windows)';
 
+const ISO_ALPHA2_CODES = new Set(`
+  AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI
+  BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN
+  CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG ER ES ET FI FJ FK FM
+  FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN
+  HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP
+  KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML
+  MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR
+  NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA
+  SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG
+  TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN
+  VU WF WS YE YT ZA ZM ZW
+`.trim().split(/\s+/));
+const HOME_LOCATION = parseHomeLocation(process.env.HOME_LOCATION);
+
+function parseHomeLocation(value) {
+  if (!value?.trim()) return null;
+  const parts = value.split(',').map(part => part.trim());
+  const country = parts.length === 1 ? parts[0] : parts[2];
+  const code = /^[a-z]{2}$/i.test(country) ? country.toUpperCase() : null;
+  if (parts.length === 1 && ISO_ALPHA2_CODES.has(code)) {
+    return { code, lat: null, lon: null };
+  }
+
+  const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+  const [lat, lon] = parts.map(Number);
+  if ((parts.length === 2 || (parts.length === 3 && ISO_ALPHA2_CODES.has(code))) &&
+      decimal.test(parts[0]) && decimal.test(parts[1]) &&
+      Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+    return { code, lat, lon };
+  }
+  throw new Error(`Invalid HOME_LOCATION: ${value}. Expected an ISO 3166-1 alpha-2 country code or lat,lon[,CC] with latitude within ±90 and longitude within ±180.`);
+}
+
 function findNetMerge() {
   const win = process.platform === 'win32';
   const override = process.env.NET_MERGE_BIN;
@@ -244,7 +278,7 @@ const PUBLIC_TRACKER_CATALOG = Object.values(PUBLIC_TRACKER_FEEDS).map((f) => ({
 }));
 
 // Geographic Compass Quadrants (radians)
-// NE (-82 deg to +8 deg): Asia / India
+// NE (-82 deg to +8 deg): Asia
 // NW (-172 deg to -92 deg): Europe
 // SW (+98 deg to +172 deg): Americas
 // SE (+12 deg to +88 deg): MEA / Oceania / Other
@@ -788,11 +822,7 @@ function mapCountryToSectorAngle(countryCode, bucket) {
   let minDeg = 12;
   let maxDeg = 86;
 
-  if (countryCode === 'IN') {
-    region = 'asia';
-    minDeg = -55;
-    maxDeg = -20; // tight Indian sub-corridor inside NE Asia quadrant
-  } else if (ASIA_CODES.has(countryCode)) {
+  if (ASIA_CODES.has(countryCode)) {
     region = 'asia';
     minDeg = -84;
     maxDeg = 6;
@@ -804,6 +834,13 @@ function mapCountryToSectorAngle(countryCode, bucket) {
     region = 'americas';
     minDeg = 96;
     maxDeg = 174;
+  }
+
+  // Home-country peers keep their region but sit in a tight band in the middle of its quadrant
+  // (for IN inside Asia this is the original -55..-20 degree corridor).
+  if (HOME_LOCATION?.code && countryCode === HOME_LOCATION.code) {
+    const span = maxDeg - minDeg;
+    [minDeg, maxDeg] = [minDeg + span * (29 / 90), minDeg + span * (64 / 90)];
   }
 
   const deg = minDeg + bucket * (maxDeg - minDeg);
@@ -1566,6 +1603,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
     latestSnapshot = {
       time: nowLocalTime(),
       netMergeAvailable: Boolean(NET_MERGE_BIN),
+      home: HOME_LOCATION,
       tokenRequired: Boolean(COCKPIT_TOKEN),
       autopilotEnabled,
       qbitOnline: true,
@@ -1686,6 +1724,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
     latestSnapshot = {
       time: nowLocalTime(),
       netMergeAvailable: Boolean(NET_MERGE_BIN),
+      home: HOME_LOCATION,
       tokenRequired: Boolean(COCKPIT_TOKEN),
       autopilotEnabled,
       qbitOnline: false,
