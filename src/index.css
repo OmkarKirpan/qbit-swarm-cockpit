@@ -1,0 +1,77 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+
+  /* True-black flat elevation tokens (taste-skill seed 1080390970) */
+  --color-ground: #000000;
+  --color-surface: #111111;
+  --color-raised: #1e1e1e;
+  --color-active: #2a2a2a;
+  --color-rule: #1c1c1c;
+  --color-control: #3a3a3a;
+
+  /* Crisp neutral inks (4.5:1+ everywhere) */
+  --color-ink: #ffffff;
+  --color-muted: #b8b8b8;
+  --color-faint: #9a9a9a;
+
+  /* 4-hue semantic data system */
+  --color-lime: #c6f24e;
+  --color-cyan: #38bdf8;
+  --color-amber: #f5b041;
+  --color-coral: #f06277;
+
+  /* Pale-on-dark status pill tokens */
+  --color-pill-lime: #1e280d;
+  --color-pill-lime-ink: #c6f24e;
+  --color-pill-cyan: #0d2533;
+  --color-pill-cyan-ink: #5cc8ff;
+  --color-pill-amber: #2a2110;
+  --color-pill-amber-ink: #f5b955;
+  --color-pill-coral: #2d161c;
+  --color-pill-coral-ink: #f47b8d;
+  --color-pill-neutral: #222222;
+  --color-pill-neutral-ink: #e5e5e5;
+}
+
+@layer base {
+  html, body {
+    color-scheme: dark;
+    overflow-x: clip;
+    background-color: var(--color-ground);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-cyan);
+    outline-offset: 2px;
+  }
+}
+
+.num,
+number-flow-react {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Override globe.gl / three-render-objects injected overlays to match true-black-flat */
+.scene-nav-info {
+  display: none !important;
+}
+
+.float-tooltip-kap {
+  background: #1e1e1e !important;
+  color: #ffffff !important;
+  border: 1px solid #3a3a3a !important;
+  border-radius: 12px !important;
+  box-shadow: none !important;
+  font-family: var(--font-sans) !important;
+  font-size: 12px !important;
+  line-height: 1.4 !important;
+  font-variant-numeric: tabular-nums !important;
+  padding: 6px 10px !important;
+  pointer-events: none !important;
+}

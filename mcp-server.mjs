@@ -1,0 +1,156 @@
+#!/usr/bin/env node
+// Zero-dependency stdio MCP server for Swarm Cockpit (qBittorrent + net-merge)
+import readline from 'node:readline';
+
+const COCKPIT_BASE = process.env.COCKPIT_URL || 'http://127.0.0.1:4777';
+
+const TOOLS = [
+  {
+    name: 'get_swarm_telemetry',
+    description: 'Get live dual-link (Ethernet + Hotspot) Mbit/s, Hotspot GiB consumed, torrent progress/ETA, peer slot utilization, top contributing countries, and armed conditional triggers.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'boost_trackers_and_recycle_peers',
+    description: 'Inject live verified public trackers into the active torrent, flush 0-byte stalled peer slots, and force tracker reannounce.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        recycleStalled: { type: 'boolean', description: 'Also recycle stalled 0-byte peer slots (default true)' }
+      }
+    }
+  },
+  {
+    name: 'set_hotspot_data_cap',
+    description: 'Set or clear the mobile Hotspot GiB auto-cutoff threshold (pauses net-merge automatically when reached), or reset session GiB counters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        capGiB: { type: 'number', description: 'GiB threshold (0 for unlimited)' },
+        resetMeter: { type: 'boolean', description: 'Reset cumulative session byte counters to 0' }
+      }
+    }
+  },
+  {
+    name: 'audit_torrent_executables',
+    description: 'Inspect scripts and executables inside the active torrent: returns SHA-256 hashes, Windows Authenticode signature status, VirusTotal hash URLs, and safe plain-text script contents.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'run_cockpit_command',
+    description: 'Execute a natural-language Swarm Cockpit command, conditional trigger (e.g. "when fg-02.bin finishes pause bonding"), or add a magnet:? URI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Natural language command, trigger rule, or magnet:? URI' }
+      },
+      required: ['command']
+    }
+  }
+];
+
+async function cockpitGet(path) {
+  const r = await fetch(`${COCKPIT_BASE}${path}`, { signal: AbortSignal.timeout(4000) });
+  if (!r.ok) throw new Error(`Cockpit HTTP ${r.status}`);
+  return await r.json();
+}
+
+async function cockpitPost(path, body) {
+  const r = await fetch(`${COCKPIT_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!r.ok) throw new Error(`Cockpit HTTP ${r.status}`);
+  return await r.json();
+}
+
+async function callTool(name, args = {}) {
+  if (name === 'get_swarm_telemetry') {
+    const s = await cockpitGet('/api/snapshot');
+    const active = s.torrents?.find(t => t.hash === s.selectedHash);
+    return {
+      time: s.time,
+      qbitOnline: s.qbitOnline,
+      netMergeActive: s.netMerge?.active,
+      adapters: s.netMerge?.adapters,
+      metering: s.metering,
+      activeTorrent: active || null,
+      peerTotals: s.peerTotals,
+      topCountries: s.topCountries,
+      automationRules: s.automationRules,
+      tailscaleUrl: s.tailscaleUrl
+    };
+  }
+  if (name === 'boost_trackers_and_recycle_peers') {
+    await cockpitPost('/api/action', { type: 'injectTrackers' });
+    if (args.recycleStalled !== false) {
+      await cockpitPost('/api/action', { type: 'recyclePeers' });
+    }
+    const s = await cockpitGet('/api/snapshot');
+    return { ok: true, latestLog: s.copilotLog?.slice(0, 2), peerTotals: s.peerTotals };
+  }
+  if (name === 'set_hotspot_data_cap') {
+    if (args.resetMeter) await cockpitPost('/api/action', { type: 'resetMeter' });
+    if (typeof args.capGiB === 'number') {
+      await cockpitPost('/api/action', { type: 'setHotspotCap', capGiB: args.capGiB });
+    }
+    const s = await cockpitGet('/api/snapshot');
+    return { ok: true, metering: s.metering };
+  }
+  if (name === 'audit_torrent_executables') {
+    const s = await cockpitGet('/api/snapshot');
+    return { findings: s.securityFindings || [] };
+  }
+  if (name === 'run_cockpit_command') {
+    const res = await cockpitPost('/api/command', { command: args.command });
+    return { ok: true, entry: res.entry };
+  }
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+function sendResponse(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+}
+
+function sendError(id, code, message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }) + '\n');
+}
+
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.id === undefined) return; // notification
+
+  try {
+    if (msg.method === 'initialize') {
+      return sendResponse(msg.id, {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'qbit-swarm-cockpit-mcp', version: '2.0.0' }
+      });
+    }
+    if (msg.method === 'tools/list') {
+      return sendResponse(msg.id, { tools: TOOLS });
+    }
+    if (msg.method === 'tools/call') {
+      const out = await callTool(msg.params?.name, msg.params?.arguments || {});
+      return sendResponse(msg.id, {
+        content: [{ type: 'text', text: JSON.stringify(out, null, 2) }]
+      });
+    }
+    sendError(msg.id, -32601, `Method not found: ${msg.method}`);
+  } catch (err) {
+    sendResponse(msg.id, {
+      isError: true,
+      content: [{ type: 'text', text: `Error: ${err.message}` }]
+    });
+  }
+});

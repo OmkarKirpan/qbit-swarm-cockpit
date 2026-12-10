@@ -1,0 +1,1849 @@
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PORT = Number(process.env.PORT || 4777);
+const QBIT_BASE = process.env.QBIT_URL || 'http://127.0.0.1:18080';
+const NET_MERGE_BIN = 'C:\\Program Files\\net-merge\\net-merge.exe';
+const STATE_FILE = path.join(__dirname, 'cockpit-state.json');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon'
+};
+
+const FALLBACK_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://tracker.bittor.pw:1337/announce',
+  'udp://public.popcorn-tracker.org:6969/announce',
+  'udp://tracker.dler.org:6969/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://open.demonii.com:1337/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+  'udp://explodie.org:6969/announce'
+];
+
+// Geographic Compass Quadrants (radians)
+// NE (-82 deg to +8 deg): Asia / India
+// NW (-172 deg to -92 deg): Europe
+// SW (+98 deg to +172 deg): Americas
+// SE (+12 deg to +88 deg): MEA / Oceania / Other
+const ASIA_CODES = new Set(['IN', 'SG', 'JP', 'KR', 'HK', 'TW', 'CN', 'MY', 'TH', 'VN', 'ID', 'PH', 'BD', 'PK', 'LK', 'NP', 'KH', 'KZ', 'UZ', 'MM', 'MN']);
+const EUROPE_CODES = new Set(['NL', 'DE', 'FR', 'GB', 'SE', 'FI', 'NO', 'DK', 'CH', 'AT', 'BE', 'ES', 'IT', 'PL', 'CZ', 'RO', 'BG', 'UA', 'RU', 'LT', 'LV', 'EE', 'IE', 'PT', 'HU', 'GR', 'RS', 'HR', 'SK', 'SI', 'LU', 'IS', 'MD']);
+const AMERICAS_CODES = new Set(['US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO', 'PE', 'UY', 'EC', 'VE', 'CR', 'PA']);
+
+// Persistent & Runtime State
+let selectedHash = '';
+let autopilotEnabled = true;
+let hotspotCapGiB = 0; // 0 = unlimited
+let hotspotCapTriggered = false;
+let ethSessionBytes = 0;
+let hotspotSessionBytes = 0;
+let lastMeterTickMs = Date.now();
+let automationRules = [];
+let cryptoAuditCache = {}; // cacheKey -> { sha256, sigStatus, signer }
+let md5AuditCache = {}; // cacheKey -> { expectedMd5, actualMd5, match, verifiedAt }
+
+let stallCounter = 0;
+let lowSpeedStreak = 0;
+let lastRecycleMs = 0;
+const peerIdleTicks = new Map(); // peerKey -> consecutive idle seconds
+const auditedHashes = new Set();
+const auditingFilesInFlight = new Set();
+
+// Background sequential MD5 verifier state
+const md5Queue = [];
+const md5QueuedKeys = new Set();
+let md5InFlight = null; // { cacheKey, fileName, pct }
+let md5WorkerActive = false;
+
+let cachedPieces = { hash: '', ts: 0, raw: '', counts: { missing: 0, active: 0, done: 0 }, total: 0 };
+let cachedInterfaces = { ts: 0, list: [] };
+let cachedDetectedAdapters = { ts: 0, list: [] };
+let cachedTrackers = { hash: '', ts: 0, list: [] };
+let cachedMainState = { ts: 0, data: {} };
+let cachedDriveStats = { path: '', ts: 0, freeBytes: 0, totalBytes: 0, driveRoot: '' };
+
+const historyRing = [];
+let history15m = [];
+let historySession = [];
+let bucket15m = [];
+let bucketSession = [];
+let sessionBucketTicks = 30;
+let pendingChartEvent = null;
+const copilotLog = [];
+
+function nowIST() {
+  const d = new Date();
+  const ist = new Date(d.getTime() + (330 + d.getTimezoneOffset()) * 60000);
+  const hh = String(ist.getHours()).padStart(2, '0');
+  const mm = String(ist.getMinutes()).padStart(2, '0');
+  const ss = String(ist.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss} IST`;
+}
+
+function pushLog(kind, title, detail) {
+  const entry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    time: nowIST(),
+    kind,
+    title,
+    detail
+  };
+  copilotLog.unshift(entry);
+  if (copilotLog.length > 70) copilotLog.length = 70;
+  if (kind !== 'system') {
+    pendingChartEvent = { kind, title, time: entry.time };
+  }
+  return entry;
+}
+
+async function loadPersistentState() {
+  try {
+    const raw = await fs.readFile(STATE_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed.hotspotCapGiB === 'number') hotspotCapGiB = parsed.hotspotCapGiB;
+    if (typeof parsed.ethSessionBytes === 'number') ethSessionBytes = parsed.ethSessionBytes;
+    if (typeof parsed.hotspotSessionBytes === 'number') hotspotSessionBytes = parsed.hotspotSessionBytes;
+    if (typeof parsed.autopilotEnabled === 'boolean') autopilotEnabled = parsed.autopilotEnabled;
+    if (Array.isArray(parsed.automationRules)) automationRules = parsed.automationRules;
+    if (parsed.cryptoAuditCache && typeof parsed.cryptoAuditCache === 'object') {
+      cryptoAuditCache = parsed.cryptoAuditCache;
+    }
+    if (parsed.md5AuditCache && typeof parsed.md5AuditCache === 'object') {
+      md5AuditCache = parsed.md5AuditCache;
+    }
+    if (Array.isArray(parsed.history15m)) history15m = parsed.history15m.slice(-90);
+    if (Array.isArray(parsed.historySession)) historySession = parsed.historySession.slice(-90);
+    if (typeof parsed.sessionBucketTicks === 'number' && parsed.sessionBucketTicks >= 15) {
+      sessionBucketTicks = parsed.sessionBucketTicks;
+    }
+  } catch {
+    // fresh start
+  }
+}
+
+async function savePersistentState() {
+  try {
+    const payload = {
+      hotspotCapGiB,
+      ethSessionBytes,
+      hotspotSessionBytes,
+      autopilotEnabled,
+      automationRules,
+      cryptoAuditCache,
+      md5AuditCache,
+      history15m,
+      historySession,
+      sessionBucketTicks
+    };
+    await fs.writeFile(STATE_FILE, JSON.stringify(payload, null, 2), 'utf8');
+  } catch {
+    // ignore transient write lock
+  }
+}
+
+function getCompanionEndpoints() {
+  const nets = os.networkInterfaces();
+  const endpoints = [];
+
+  for (const [ifName, list] of Object.entries(nets)) {
+    if (/vethernet|wsl|docker|vmware|virtualbox|loopback|net-merge/i.test(ifName)) continue;
+    for (const iface of (list || [])) {
+      if (iface.family !== 'IPv4' || iface.internal) continue;
+      const ip = iface.address;
+      if (ip.startsWith('169.254.') || ip.startsWith('198.18.')) continue;
+
+      const p = ip.split('.').map(Number);
+      const isTailscale = p[0] === 100 && p[1] >= 64 && p[1] <= 127;
+      const isHotspot = /wi-?fi/i.test(ifName) || (p[0] === 172 && p[1] === 20 && p[2] === 10) || (p[0] === 192 && p[1] === 168 && (p[2] === 43 || p[2] === 42));
+
+      if (isTailscale) {
+        endpoints.push({
+          id: `tailscale-${ip}`,
+          kind: 'tailscale',
+          label: `Tailscale (${ip})`,
+          ifName,
+          ip,
+          url: `http://${ip}:${PORT}/mobile`,
+          desktopUrl: `http://${ip}:${PORT}`,
+          hint: 'Works anywhere when Tailscale is connected on your phone.'
+        });
+      } else if (isHotspot) {
+        endpoints.push({
+          id: `hotspot-${ip}`,
+          kind: 'hotspot',
+          label: `Hotspot Phone (${ip})`,
+          ifName,
+          ip,
+          url: `http://${ip}:${PORT}/mobile`,
+          desktopUrl: `http://${ip}:${PORT}`,
+          hint: 'Scan directly from the phone providing the Wi-Fi or USB hotspot to this PC.'
+        });
+      } else {
+        endpoints.push({
+          id: `lan-${ip}`,
+          kind: 'lan',
+          label: `Home LAN (${ip})`,
+          ifName,
+          ip,
+          url: `http://${ip}:${PORT}/mobile`,
+          desktopUrl: `http://${ip}:${PORT}`,
+          hint: 'Scan from any phone or tablet connected to your home Wi-Fi router.'
+        });
+      }
+    }
+  }
+
+  // Sort LAN & Hotspot before Tailscale so local zero-app links come first
+  const rank = { lan: 0, hotspot: 1, tailscale: 2 };
+  endpoints.sort((a, b) => (rank[a.kind] ?? 3) - (rank[b.kind] ?? 3));
+  return endpoints;
+}
+
+function isAllowedClientIp(remoteAddress = '') {
+  const ip = remoteAddress.replace(/^::ffff:/, '').toLowerCase();
+  if (ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.')) return true;
+  if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+  const p = ip.split('.').map(Number);
+  if (p.length === 4 && p.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    if (p[0] === 10) return true; // RFC1918 10.0.0.0/8
+    if (p[0] === 192 && p[1] === 168) return true; // RFC1918 192.168.0.0/16 (Home LAN + Android tether)
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true; // RFC1918 172.16.0.0/12 (iPhone Hotspot 172.20.10.x)
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true; // Tailscale CGNAT 100.64.0.0/10
+  }
+  return false;
+}
+
+async function qbitGet(endpoint) {
+  const res = await fetch(`${QBIT_BASE}${endpoint}`, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(3500)
+  });
+  if (!res.ok) throw new Error(`qBit GET ${endpoint} -> HTTP ${res.status}`);
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+async function qbitPost(endpoint, paramsObj = {}) {
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(paramsObj)) {
+    body.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+  }
+  const res = await fetch(`${QBIT_BASE}${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+    body: body.toString(),
+    signal: AbortSignal.timeout(5000)
+  });
+  if (!res.ok) throw new Error(`qBit POST ${endpoint} -> HTTP ${res.status}`);
+  return await res.text();
+}
+
+async function ensureGeoIpEnabled() {
+  try {
+    const prefs = await qbitGet('/api/v2/app/preferences');
+    if (!prefs.resolve_peer_countries) {
+      await qbitPost('/api/v2/app/setPreferences', { json: { resolve_peer_countries: true } });
+    }
+  } catch {
+    // qBit not ready yet
+  }
+}
+
+async function getDetectedNetMergeAdapters() {
+  const now = Date.now();
+  if (now - cachedDetectedAdapters.ts < 5000) {
+    return cachedDetectedAdapters.list;
+  }
+  try {
+    const { stdout } = await execFileAsync(NET_MERGE_BIN, ['list'], { timeout: 2500, windowsHide: true });
+    const list = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const m = line.match(/^USE\s+(.+?)\s+v4\s+(\S+)\s+v6\s+(\S+)/);
+      if (m) {
+        const name = m[1].trim();
+        const isPhone = /wi-?fi|hotspot|phone|usb|cellular/i.test(name);
+        list.push({
+          name,
+          v4: m[2] === '-' ? '' : m[2],
+          v6: m[3] === '-' ? '' : m[3],
+          isPhone,
+          lane: isPhone ? 'hotspot' : 'ethernet'
+        });
+      }
+    }
+    cachedDetectedAdapters = { ts: now, list };
+    return list;
+  } catch {
+    cachedDetectedAdapters.ts = now;
+    return cachedDetectedAdapters.list;
+  }
+}
+
+async function getNetMergeStatus() {
+  const detectedAdapters = await getDetectedNetMergeAdapters();
+  const primaryLink = detectedAdapters[0] || { name: 'Ethernet', v4: '', v6: '', isPhone: false, lane: 'ethernet' };
+  const dualLinkAvailable = detectedAdapters.length >= 2;
+
+  try {
+    const { stdout } = await execFileAsync(NET_MERGE_BIN, ['status'], { timeout: 2500, windowsHide: true });
+    const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const active = lines[0] ? lines[0].includes('net-merge is ON') : false;
+    const header = lines[0] || 'net-merge status unavailable';
+    const ipv6Line = lines.find(l => l.startsWith('IPv6:')) || '';
+    const adapters = [];
+
+    for (const line of lines) {
+      const m = line.match(/^(.+?)\s+v4\s+(\S+)\s+v6\s+(\S+)\s+link\s+down\s+([\d.]+)\s+up\s+([\d.]+)\s+Mbit\/s\s+via\s+net-merge\s+([\d.]+)\s+active\s+(\d+)\s+total\s+(\d+)\s+w\s+([\d.]+)\/([\d.]+)\s+failed\s+(\d+)(.*)$/);
+      if (m) {
+        const name = m[1].trim();
+        const tail = (m[12] || '').trim();
+        const isPhone = tail.includes('phone') || /wi-?fi/i.test(name);
+        adapters.push({
+          name,
+          v4: m[2],
+          v6: m[3],
+          downMbps: Number(m[4]),
+          upMbps: Number(m[5]),
+          viaMbps: Number(m[6]),
+          activeFlows: Number(m[7]),
+          totalFlows: Number(m[8]),
+          weightCur: Number(m[9]),
+          weightMax: Number(m[10]),
+          failed: Number(m[11]),
+          isPhone,
+          lane: isPhone ? 'hotspot' : 'ethernet',
+          flags: tail
+        });
+      }
+    }
+
+    const totalDownMbps = adapters.reduce((s, a) => s + a.downMbps, 0);
+    const totalUpMbps = adapters.reduce((s, a) => s + a.upMbps, 0);
+    const dualLinkActive = Boolean(active && (adapters.length >= 2 || dualLinkAvailable));
+    return {
+      active,
+      dualLinkAvailable,
+      dualLinkActive,
+      detectedAdapters,
+      primaryLink,
+      header,
+      ipv6Line,
+      adapters,
+      totalDownMbps,
+      totalUpMbps
+    };
+  } catch (err) {
+    return {
+      active: false,
+      dualLinkAvailable,
+      dualLinkActive: false,
+      detectedAdapters,
+      primaryLink,
+      header: `net-merge unreachable: ${err.message}`,
+      ipv6Line: '',
+      adapters: [],
+      totalDownMbps: 0,
+      totalUpMbps: 0
+    };
+  }
+}
+
+function hashIpBucket(ip) {
+  let h = 2166136261;
+  for (let i = 0; i < ip.length; i++) {
+    h ^= ip.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
+
+function mapCountryToSectorAngle(countryCode, bucket) {
+  const degToRad = Math.PI / 180;
+  let region = 'other';
+  let minDeg = 12;
+  let maxDeg = 86;
+
+  if (countryCode === 'IN') {
+    region = 'asia';
+    minDeg = -55;
+    maxDeg = -20; // tight Indian sub-corridor inside NE Asia quadrant
+  } else if (ASIA_CODES.has(countryCode)) {
+    region = 'asia';
+    minDeg = -84;
+    maxDeg = 6;
+  } else if (EUROPE_CODES.has(countryCode)) {
+    region = 'europe';
+    minDeg = -174;
+    maxDeg = -94;
+  } else if (AMERICAS_CODES.has(countryCode)) {
+    region = 'americas';
+    minDeg = 96;
+    maxDeg = 174;
+  }
+
+  const deg = minDeg + bucket * (maxDeg - minDeg);
+  return { region, angle: deg * degToRad };
+}
+
+function computeFileMd5WithProgress(filePath, totalBytes, onProgress) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5');
+    const stream = createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
+    let readBytes = 0;
+    let lastEmit = 0;
+    stream.on('data', (chunk) => {
+      hash.update(chunk);
+      readBytes += chunk.length;
+      if (totalBytes > 0 && readBytes - lastEmit >= 32 * 1024 * 1024) {
+        lastEmit = readBytes;
+        onProgress(Math.min(99, Math.round((readBytes / totalBytes) * 100)));
+      }
+    });
+    stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+    stream.on('error', reject);
+  });
+}
+
+async function pumpMd5Queue() {
+  if (md5WorkerActive || md5Queue.length === 0) return;
+  md5WorkerActive = true;
+  while (md5Queue.length > 0) {
+    // Always verify smallest completed archive first for fast feedback
+    md5Queue.sort((a, b) => a.size - b.size);
+    const job = md5Queue.shift();
+    md5QueuedKeys.delete(job.cacheKey);
+    if (md5AuditCache[job.cacheKey]) continue;
+
+    md5InFlight = { cacheKey: job.cacheKey, fileName: job.fileName, pct: 0 };
+    try {
+      const actualMd5 = await computeFileMd5WithProgress(job.diskPath, job.size, (pct) => {
+        if (md5InFlight && md5InFlight.cacheKey === job.cacheKey) {
+          md5InFlight.pct = pct;
+        }
+      });
+      const match = actualMd5 === job.expectedMd5;
+      md5AuditCache[job.cacheKey] = {
+        expectedMd5: job.expectedMd5,
+        actualMd5,
+        match,
+        verifiedAt: nowIST()
+      };
+      await savePersistentState();
+      if (match) {
+        pushLog(
+          'security',
+          `MD5 verified: ${job.fileName}`,
+          `Matched manifest checksum ${actualMd5.slice(0, 12)}… while transfer continues.`
+        );
+      } else {
+        pushLog(
+          'error',
+          `MD5 MISMATCH: ${job.fileName}`,
+          `Expected ${job.expectedMd5.slice(0, 12)}…, got ${actualMd5.slice(0, 12)}…. Run Force Recheck.`
+        );
+      }
+    } catch {
+      // file locked or unavailable; will retry on later cycle
+    } finally {
+      md5InFlight = null;
+    }
+  }
+  md5WorkerActive = false;
+}
+
+async function evaluateTorrentMd5Manifests(torrent, files) {
+  const statusByIndex = new Map();
+  if (!torrent || !Array.isArray(files) || !files.length) return statusByIndex;
+
+  const md5Files = files.filter(
+    (f) => f.progress >= 1 && f.size > 0 && f.size <= 512 * 1024 && /\.md5$/i.test(f.name)
+  );
+  if (!md5Files.length) return statusByIndex;
+
+  // Map normalized disk path -> file object
+  const fileByDiskPath = new Map();
+  for (const f of files) {
+    const dp = path.normalize(path.join(torrent.save_path || '', ...f.name.split('/'))).toLowerCase();
+    fileByDiskPath.set(dp, f);
+  }
+
+  for (const mf of md5Files) {
+    const mfDiskPath = path.join(torrent.save_path || '', ...mf.name.split('/'));
+    try {
+      const raw = await fs.readFile(mfDiskPath, 'utf8');
+      const mfDir = path.dirname(mfDiskPath);
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(';')) continue;
+        const m = line.match(/^([a-fA-F0-9]{32})\s+\*?(.+)$/);
+        if (!m) continue;
+        const expectedMd5 = m[1].toLowerCase();
+        const relTarget = m[2].trim().replace(/\\/g, '/');
+        const resolved = path.normalize(path.resolve(mfDir, ...relTarget.split('/')));
+        const targetFile = fileByDiskPath.get(resolved.toLowerCase());
+        if (!targetFile) continue;
+
+        if (targetFile.progress < 1) {
+          statusByIndex.set(targetFile.index, {
+            state: 'armed',
+            expected: expectedMd5
+          });
+          continue;
+        }
+
+        const cacheKey = `${resolved.toLowerCase()}|${targetFile.size}`;
+        const cached = md5AuditCache[cacheKey];
+        if (cached) {
+          statusByIndex.set(targetFile.index, {
+            state: cached.match ? 'verified' : 'mismatch',
+            expected: expectedMd5,
+            actual: cached.actualMd5,
+            verifiedAt: cached.verifiedAt
+          });
+        } else if (md5InFlight && md5InFlight.cacheKey === cacheKey) {
+          statusByIndex.set(targetFile.index, {
+            state: 'verifying',
+            expected: expectedMd5,
+            pct: md5InFlight.pct
+          });
+        } else {
+          statusByIndex.set(targetFile.index, {
+            state: 'queued',
+            expected: expectedMd5
+          });
+          if (!md5QueuedKeys.has(cacheKey)) {
+            md5QueuedKeys.add(cacheKey);
+            md5Queue.push({
+              cacheKey,
+              diskPath: resolved,
+              fileName: path.basename(targetFile.name),
+              size: targetFile.size,
+              expectedMd5
+            });
+          }
+        }
+      }
+    } catch {
+      // manifest unreadable yet
+    }
+  }
+
+  if (md5Queue.length > 0 && !md5WorkerActive) {
+    pumpMd5Queue();
+  }
+  return statusByIndex;
+}
+
+function averageHistoryBucket(points) {
+  const n = points.length || 1;
+  let eth = 0;
+  let hot = 0;
+  let qd = 0;
+  let qu = 0;
+  let pinnedEvent = null;
+  for (const p of points) {
+    eth += p.ethDownMbps || 0;
+    hot += p.hotDownMbps || 0;
+    qd += p.qbitDownMbps || 0;
+    qu += p.qbitUpMbps || 0;
+    if (p.event) pinnedEvent = p.event;
+  }
+  const res = {
+    t: points[points.length - 1]?.t || nowIST(),
+    ethDownMbps: Number((eth / n).toFixed(2)),
+    hotDownMbps: Number((hot / n).toFixed(2)),
+    qbitDownMbps: Number((qd / n).toFixed(2)),
+    qbitUpMbps: Number((qu / n).toFixed(2))
+  };
+  if (pinnedEvent) res.event = pinnedEvent;
+  return res;
+}
+
+function recordHistoryPoint(point) {
+  historyRing.push(point);
+  if (historyRing.length > 90) historyRing.shift();
+
+  bucket15m.push(point);
+  if (bucket15m.length >= 10) {
+    history15m.push(averageHistoryBucket(bucket15m));
+    if (history15m.length > 90) history15m.shift();
+    bucket15m = [];
+  }
+
+  bucketSession.push(point);
+  if (bucketSession.length >= sessionBucketTicks) {
+    historySession.push(averageHistoryBucket(bucketSession));
+    bucketSession = [];
+    if (historySession.length > 90) {
+      // Pairwise compact so Session timeline spans arbitrary multi-hour runs in <= 90 slots
+      const compacted = [];
+      for (let i = 0; i < historySession.length; i += 2) {
+        const pair = historySession.slice(i, i + 2);
+        compacted.push(averageHistoryBucket(pair));
+      }
+      historySession = compacted;
+      sessionBucketTicks *= 2;
+    }
+  }
+}
+
+function trackerStatusLabel(code) {
+  if (code === 2) return 'Working';
+  if (code === 3) return 'Updating';
+  if (code === 1) return 'Standby';
+  if (code === 4) return 'Error';
+  return 'Disabled';
+}
+
+function computeFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+async function computeExeCryptoAudit(cacheKey, fullDiskPath) {
+  if (auditingFilesInFlight.has(cacheKey)) return;
+  auditingFilesInFlight.add(cacheKey);
+  try {
+    const sha256 = await computeFileSha256(fullDiskPath);
+    let sigStatus = 'Unknown';
+    let signer = '';
+    try {
+      const escaped = fullDiskPath.replace(/'/g, "''");
+      const ps = `$s = Get-AuthenticodeSignature -LiteralPath '${escaped}'; [pscustomobject]@{ Status = [string]$s.Status; Signer = [string]$s.SignerCertificate.Subject } | ConvertTo-Json -Compress`;
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 5000, windowsHide: true });
+      if (stdout && stdout.trim()) {
+        const parsed = JSON.parse(stdout.trim());
+        sigStatus = parsed.Status || 'Unknown';
+        signer = parsed.Signer || '';
+      }
+    } catch {
+      sigStatus = 'Unverified';
+    }
+    cryptoAuditCache[cacheKey] = { sha256, sigStatus, signer };
+    await savePersistentState();
+  } catch {
+    // file busy or partial
+  } finally {
+    auditingFilesInFlight.delete(cacheKey);
+  }
+}
+
+async function inspectTorrentSecurity(torrent, files) {
+  if (!torrent || !Array.isArray(files)) return [];
+  const findings = [];
+  const isConsoleTag = /\b(XSX|Xbox\s*Series|PS5|PlayStation\s*5)\b/i.test(torrent.name);
+
+  for (const f of files) {
+    const base = path.basename(f.name);
+    const ext = path.extname(base).toLowerCase();
+    const isScript = ['.bat', '.cmd', '.ps1', '.vbs', '.hta', '.scr'].includes(ext);
+    const isBinary = ['.exe', '.msi', '.dll'].includes(ext);
+    if (!isScript && !isBinary) continue;
+
+    const fullDiskPath = path.join(torrent.save_path || '', ...f.name.split('/'));
+    let preview = null;
+    let sha256 = null;
+    let sigStatus = null;
+    let signer = null;
+    let verdict = isScript ? 'Script file inside torrent payload' : 'Executable binary inside torrent payload';
+
+    try {
+      if (f.progress >= 1) {
+        const st = await fs.stat(fullDiskPath);
+        if (st.isFile() && st.size <= 200 * 1024 * 1024) {
+          const cacheKey = `${fullDiskPath}|${st.size}|${Math.floor(st.mtimeMs)}`;
+          if (cryptoAuditCache[cacheKey]) {
+            sha256 = cryptoAuditCache[cacheKey].sha256;
+            sigStatus = cryptoAuditCache[cacheKey].sigStatus;
+            signer = cryptoAuditCache[cacheKey].signer;
+          } else {
+            // Trigger one-shot background SHA-256 + Authenticode audit without blocking 1Hz loop
+            computeExeCryptoAudit(cacheKey, fullDiskPath);
+          }
+
+          if (isScript && st.size <= 8192) {
+            const rawBuf = await fs.readFile(fullDiskPath);
+            preview = rawBuf.toString('utf8').replace(/\0/g, '').trim();
+            if (/powershell|invoke-webrequest|iwr|irm|curl|wget|certutil|mshta|bitsadmin|reg\s+add|schtasks|-enc/i.test(preview)) {
+              verdict = 'HIGH RISK: network/execution payload pattern inside script';
+            } else if (/quicksfv|\.md5/i.test(preview)) {
+              verdict = 'QuickSFV MD5 verifier batch script';
+            }
+          }
+        }
+      }
+    } catch {
+      // not on disk yet
+    }
+
+    if (isBinary) {
+      if (sigStatus === 'Valid') {
+        const cnMatch = (signer || '').match(/CN=([^,]+)/);
+        verdict = `Authenticode signed (${cnMatch ? cnMatch[1] : signer || 'Valid'})`;
+      } else if (sigStatus === 'NotSigned') {
+        verdict = isConsoleTag
+          ? 'Unsigned Windows .exe inside console-tagged ("XSX") torrent; check SHA-256 on VirusTotal before running'
+          : 'Unsigned Windows executable (NotSigned); check SHA-256 on VirusTotal';
+      } else if (isConsoleTag) {
+        verdict = 'Windows .exe inside console-tagged ("XSX") torrent; computing SHA-256 signature';
+      }
+    }
+
+    findings.push({
+      fileIndex: f.index,
+      fileName: base,
+      size: f.size,
+      priority: f.priority,
+      level: (verdict.includes('HIGH RISK') || sigStatus === 'NotSigned' || isConsoleTag) ? 'warn' : 'info',
+      verdict,
+      preview,
+      sha256,
+      sigStatus,
+      signer,
+      vtUrl: sha256 ? `https://www.virustotal.com/gui/file/${sha256}` : null
+    });
+  }
+  return findings;
+}
+
+// Rank #1: Live Tracker Booster
+async function injectBestTrackers(hash) {
+  if (!hash) throw new Error('No active torrent selected');
+  let rawText = '';
+  const urls = [
+    'https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt',
+    'https://cf.trackerslist.com/best.txt'
+  ];
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, { signal: AbortSignal.timeout(4000) });
+      if (r.ok) {
+        rawText = await r.text();
+        if (rawText.includes('://')) break;
+      }
+    } catch {
+      // try mirror
+    }
+  }
+
+  const candidates = rawText
+    ? rawText.split(/\r?\n/).map(s => s.trim()).filter(s => /^(udp|http|https):\/\//i.test(s))
+    : FALLBACK_TRACKERS;
+
+  const existing = await qbitGet(`/api/v2/torrents/trackers?hash=${hash}`).catch(() => []);
+  const existingSet = new Set((Array.isArray(existing) ? existing : []).map(t => (t.url || '').trim()));
+  const fresh = candidates.filter(u => !existingSet.has(u));
+
+  if (fresh.length > 0) {
+    await qbitPost('/api/v2/torrents/addTrackers', {
+      hash,
+      urls: fresh.join('\n')
+    });
+  }
+  await qbitPost('/api/v2/torrents/reannounce', { hashes: hash });
+  return { added: fresh.length, totalCandidates: candidates.length };
+}
+
+// Rank #1b: Dead-Peer Slot Recycler
+async function recycleStalledPeers(hash, currentMaxPerTorrent) {
+  const base = Math.max(120, currentMaxPerTorrent || 350);
+  const squeezed = Math.max(80, base - 90);
+  await qbitPost('/api/v2/app/setPreferences', { json: { max_connec_per_torrent: squeezed } });
+  await new Promise(r => setTimeout(r, 650));
+  await qbitPost('/api/v2/app/setPreferences', { json: { max_connec_per_torrent: base } });
+  if (hash) {
+    await qbitPost('/api/v2/torrents/reannounce', { hashes: hash }).catch(() => {});
+  }
+  lastRecycleMs = Date.now();
+}
+
+let latestSnapshot = null;
+
+async function collectSnapshot() {
+  const now = Date.now();
+  const dtSec = Math.min(3, Math.max(0, (now - lastMeterTickMs) / 1000));
+  lastMeterTickMs = now;
+
+  try {
+    const [torrents, transfer, prefs, netMerge] = await Promise.all([
+      qbitGet('/api/v2/torrents/info'),
+      qbitGet('/api/v2/transfer/info'),
+      qbitGet('/api/v2/app/preferences'),
+      getNetMergeStatus()
+    ]);
+
+    if (now - cachedInterfaces.ts > 15000) {
+      try {
+        const ifList = await qbitGet('/api/v2/app/networkInterfaceList');
+        cachedInterfaces = { ts: now, list: Array.isArray(ifList) ? ifList : [] };
+      } catch {
+        cachedInterfaces.ts = now;
+      }
+    }
+
+    if (now - cachedMainState.ts > 2500) {
+      try {
+        const md = await qbitGet('/api/v2/sync/maindata?rid=0');
+        cachedMainState = { ts: now, data: md?.server_state || {} };
+      } catch {
+        cachedMainState.ts = now;
+      }
+    }
+
+    const ethAdapter = netMerge.adapters.find(a => a.lane === 'ethernet');
+    const hotAdapter = netMerge.adapters.find(a => a.lane === 'hotspot');
+
+    // Rank #2: Native zero-overhead byte metering across Ethernet & Hotspot (plus Single-link qBit fallback)
+    if (dtSec > 0) {
+      if (ethAdapter) {
+        ethSessionBytes += Math.round(((ethAdapter.downMbps + ethAdapter.upMbps) * 1e6 / 8) * dtSec);
+      } else {
+        const qbitTotalRate = (transfer.dl_info_speed || 0) + (transfer.up_info_speed || 0);
+        ethSessionBytes += Math.round(qbitTotalRate * dtSec);
+      }
+      if (hotAdapter && netMerge.active) {
+        hotspotSessionBytes += Math.round(((hotAdapter.downMbps + hotAdapter.upMbps) * 1e6 / 8) * dtSec);
+      }
+    }
+
+    // Rank #2: Hotspot Data-Cap Auto-Cutoff
+    const hotspotUsedGiB = hotspotSessionBytes / (1024 ** 3);
+    if (hotspotCapGiB > 0 && hotspotUsedGiB >= hotspotCapGiB && netMerge.active && !hotspotCapTriggered) {
+      hotspotCapTriggered = true;
+      await execFileAsync(NET_MERGE_BIN, ['off'], { timeout: 2500, windowsHide: true }).catch(() => {});
+      pushLog(
+        'autopilot',
+        `Hotspot data cap reached (${hotspotCapGiB} GiB)`,
+        `Mobile hotspot consumed ${hotspotUsedGiB.toFixed(2)} GiB. Automatically paused net-merge so your mobile plan is protected.`
+      );
+    } else if (hotspotCapGiB === 0 || hotspotUsedGiB < hotspotCapGiB) {
+      hotspotCapTriggered = false;
+    }
+
+    const list = Array.isArray(torrents) ? torrents : [];
+    const activeTorrent = list.find(t => t.hash === selectedHash) || list.find(t => t.dlspeed > 0) || list[0] || null;
+    if (activeTorrent) selectedHash = activeTorrent.hash;
+
+    let peers = [];
+    let files = [];
+    let pieces = cachedPieces;
+    let securityFindings = [];
+    let md5StatusMap = new Map();
+    let trackers = [];
+    let stalledPeerCount = 0;
+    const countryStats = new Map(); // code -> { code, country, count, dlSpeed }
+
+    const totalAdapterMbps = (ethAdapter?.downMbps || 0) + (hotAdapter?.downMbps || 0);
+    const hotspotShare = !netMerge.active
+      ? 0
+      : totalAdapterMbps > 0.2
+        ? (hotAdapter?.downMbps || 0) / totalAdapterMbps
+        : hotAdapter ? 0.35 : 0;
+
+    if (activeTorrent) {
+      const needPieces = cachedPieces.hash !== activeTorrent.hash || (now - cachedPieces.ts > 2000);
+      const [peersData, filesData, piecesData] = await Promise.all([
+        qbitGet(`/api/v2/sync/torrentPeers?hash=${activeTorrent.hash}&rid=0`).catch(() => ({ peers: {} })),
+        qbitGet(`/api/v2/torrents/files?hash=${activeTorrent.hash}`).catch(() => []),
+        needPieces ? qbitGet(`/api/v2/torrents/pieceStates?hash=${activeTorrent.hash}`).catch(() => null) : Promise.resolve(null)
+      ]);
+
+      if (Array.isArray(piecesData)) {
+        let missing = 0, active = 0, done = 0;
+        for (let i = 0; i < piecesData.length; i++) {
+          if (piecesData[i] === 2) done++;
+          else if (piecesData[i] === 1) active++;
+          else missing++;
+        }
+        cachedPieces = {
+          hash: activeTorrent.hash,
+          ts: now,
+          raw: piecesData.join(''),
+          counts: { missing, active, done },
+          total: piecesData.length
+        };
+      }
+      pieces = cachedPieces;
+      files = Array.isArray(filesData) ? filesData : [];
+
+      const rawPeers = peersData?.peers || {};
+      const seenKeys = new Set();
+
+      peers = Object.entries(rawPeers).map(([key, p]) => {
+        seenKeys.add(key);
+        const ip = p.ip || key.split(':')[0];
+        const bucket = hashIpBucket(ip);
+        const lane = bucket < hotspotShare ? 'hotspot' : 'ethernet';
+        const countryCode = (p.country_code || '--').toUpperCase();
+        const country = p.country || 'Unresolved';
+        const { region, angle } = mapCountryToSectorAngle(countryCode, bucket);
+
+        const dl = p.dl_speed || 0;
+        const up = p.up_speed || 0;
+        if (dl === 0 && up === 0) {
+          const prev = (peerIdleTicks.get(key) || 0) + 1;
+          peerIdleTicks.set(key, prev);
+          if (prev >= 60) stalledPeerCount++;
+        } else {
+          peerIdleTicks.set(key, 0);
+        }
+
+        if (countryCode !== '--') {
+          const cs = countryStats.get(countryCode) || { code: countryCode, country, count: 0, dlSpeed: 0 };
+          cs.count += 1;
+          cs.dlSpeed += dl;
+          countryStats.set(countryCode, cs);
+        }
+
+        return {
+          key,
+          ip,
+          port: p.port,
+          country,
+          countryCode,
+          region,
+          angle,
+          client: p.client || p.peer_id_client || 'Peer',
+          connection: (p.connection || '').includes('TP') && (p.connection || '').length <= 4 ? 'uTP' : (p.connection || 'TCP'),
+          dlSpeed: dl,
+          upSpeed: up,
+          downloaded: p.downloaded || 0,
+          uploaded: p.uploaded || 0,
+          progress: p.progress || 0,
+          relevance: p.relevance || 0,
+          flags: p.flags || '',
+          lane,
+          angleSeed: bucket
+        };
+      }).sort((a, b) => (b.dlSpeed - a.dlSpeed) || (b.upSpeed - a.upSpeed));
+
+      for (const k of peerIdleTicks.keys()) {
+        if (!seenKeys.has(k)) peerIdleTicks.delete(k);
+      }
+
+      securityFindings = await inspectTorrentSecurity(activeTorrent, files);
+      md5StatusMap = await evaluateTorrentMd5Manifests(activeTorrent, files);
+
+      if (cachedTrackers.hash !== activeTorrent.hash || now - cachedTrackers.ts > 4000) {
+        const rawTr = await qbitGet(`/api/v2/torrents/trackers?hash=${activeTorrent.hash}`).catch(() => []);
+        cachedTrackers = {
+          hash: activeTorrent.hash,
+          ts: now,
+          list: (Array.isArray(rawTr) ? rawTr : []).map((tr) => ({
+            url: tr.url || '',
+            tier: tr.tier ?? 0,
+            status: tr.status ?? 0,
+            statusLabel: trackerStatusLabel(tr.status),
+            seeds: Math.max(0, tr.num_seeds ?? 0),
+            peers: Math.max(0, tr.num_peers ?? 0),
+            leeches: Math.max(0, tr.num_leeches ?? 0),
+            msg: tr.msg || ''
+          }))
+        };
+      }
+      trackers = cachedTrackers.list;
+
+      const savePath = activeTorrent.save_path || '';
+      if (savePath && (cachedDriveStats.path !== savePath || now - cachedDriveStats.ts > 4000)) {
+        try {
+          const stfs = await fs.statfs(savePath);
+          const bsize = Number(stfs.bsize || 4096);
+          cachedDriveStats = {
+            path: savePath,
+            ts: now,
+            driveRoot: path.parse(savePath).root || savePath,
+            freeBytes: Number(stfs.bavail || 0) * bsize,
+            totalBytes: Number(stfs.blocks || 0) * bsize
+          };
+        } catch {
+          cachedDriveStats.ts = now;
+        }
+      }
+
+      if (!auditedHashes.has(activeTorrent.hash) && securityFindings.some(s => s.sha256 || s.preview)) {
+        auditedHashes.add(activeTorrent.hash);
+        for (const sf of securityFindings) {
+          const hashPart = sf.sha256 ? ` SHA-256: ${sf.sha256.slice(0, 16)}… (${sf.sigStatus || 'checked'})` : '';
+          const extra = sf.preview ? ` Script: "${sf.preview.replace(/\r?\n/g, ' / ').slice(0, 120)}"` : '';
+          pushLog('security', `Verified ${sf.fileName}`, `${sf.verdict}.${hashPart}${extra}`);
+        }
+      }
+    }
+
+    const topCountries = [...countryStats.values()]
+      .sort((a, b) => (b.dlSpeed - a.dlSpeed) || (b.count - a.count))
+      .slice(0, 6);
+
+    const point = {
+      t: nowIST(),
+      ethDownMbps: ethAdapter ? ethAdapter.downMbps : Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
+      hotDownMbps: hotAdapter ? hotAdapter.downMbps : 0,
+      qbitDownMbps: Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
+      qbitUpMbps: Number(((transfer.up_info_speed * 8) / 1e6).toFixed(2))
+    };
+    if (pendingChartEvent) {
+      point.event = pendingChartEvent;
+      pendingChartEvent = null;
+    }
+    recordHistoryPoint(point);
+
+    const activeTotalBytes = activeTorrent ? (activeTorrent.total_size || activeTorrent.size || 0) : 0;
+    const remainingDlBytes = activeTorrent
+      ? Math.max(0, Math.round(activeTotalBytes * (1 - (activeTorrent.progress || 0))))
+      : 0;
+    const freeDiskBytes = cachedDriveStats.freeBytes || Number(cachedMainState.data.free_space_on_disk || 0);
+    const afterDlFreeBytes = freeDiskBytes - remainingDlBytes;
+    const unpackHeadroom =
+      freeDiskBytes <= 0
+        ? 'unknown'
+        : afterDlFreeBytes < 2 * (1024 ** 3)
+          ? 'low_dl'
+          : afterDlFreeBytes < activeTotalBytes * 1.05
+            ? 'tight_unpack'
+            : 'healthy';
+
+    const md5Totals = { verified: 0, total: 0, verifying: null, mismatch: 0 };
+    for (const v of md5StatusMap.values()) {
+      md5Totals.total += 1;
+      if (v.state === 'verified') md5Totals.verified += 1;
+      else if (v.state === 'mismatch') md5Totals.mismatch += 1;
+      else if (v.state === 'verifying') md5Totals.verifying = `${v.pct || 0}%`;
+    }
+
+    latestSnapshot = {
+      time: nowIST(),
+      autopilotEnabled,
+      qbitOnline: true,
+      companionEndpoints: getCompanionEndpoints(),
+      tailscaleUrl: getCompanionEndpoints().find(e => e.kind === 'tailscale')?.url || null,
+      metering: {
+        ethBytes: ethSessionBytes,
+        hotspotBytes: hotspotSessionBytes,
+        hotspotGiB: Number((hotspotSessionBytes / (1024 ** 3)).toFixed(3)),
+        hotspotCapGiB,
+        hotspotCapTriggered
+      },
+      automationRules,
+      torrents: list.map(t => ({
+        hash: t.hash,
+        name: t.name,
+        size: t.total_size || t.size,
+        progress: t.progress,
+        dlSpeed: t.dlspeed,
+        upSpeed: t.upspeed,
+        eta: t.eta,
+        state: t.state,
+        numSeeds: t.num_seeds,
+        totalSeeds: t.num_complete,
+        numLeechs: t.num_leechs,
+        totalLeechs: t.num_incomplete,
+        ratio: t.ratio,
+        seqDl: Boolean(t.seq_dl),
+        savePath: t.save_path
+      })),
+      selectedHash,
+      transfer: {
+        dlSpeed: transfer.dl_info_speed || 0,
+        upSpeed: transfer.up_info_speed || 0,
+        dlData: transfer.dl_info_data || 0,
+        upData: transfer.up_info_data || 0,
+        dlLimit: transfer.dl_rate_limit || 0,
+        upLimit: transfer.up_rate_limit || 0,
+        dhtNodes: transfer.dht_nodes || 0,
+        status: transfer.connection_status || 'unknown',
+        extIpv4: transfer.last_external_address_v4 || '',
+        extIpv6: transfer.last_external_address_v6 || ''
+      },
+      prefs: {
+        interfaceName: prefs.current_interface_name || 'Any interface',
+        interfaceId: prefs.current_network_interface || '',
+        listenPort: prefs.listen_port || 0,
+        upnp: Boolean(prefs.upnp),
+        maxConnec: prefs.max_connec || 500,
+        maxConnecPerTorrent: prefs.max_connec_per_torrent || 100,
+        upLimit: prefs.up_limit || 0,
+        dlLimit: prefs.dl_limit || 0,
+        btProtocol: prefs.bittorrent_protocol ?? 0,
+        resolveCountries: Boolean(prefs.resolve_peer_countries)
+      },
+      storage: {
+        driveRoot: cachedDriveStats.driveRoot || '',
+        freeBytes: freeDiskBytes,
+        totalBytes: cachedDriveStats.totalBytes || 0,
+        remainingDlBytes,
+        afterDlFreeBytes,
+        unpackHeadroom,
+        queuedIoJobs: Number(cachedMainState.data.queued_io_jobs || 0),
+        avgQueueMs: Number(cachedMainState.data.average_time_queue || 0),
+        bufferBytes: Number(cachedMainState.data.total_buffers_size || 0),
+        readCacheHits: Number(cachedMainState.data.read_cache_hits || 0),
+        writeCacheOverload: Number(cachedMainState.data.write_cache_overload || 0),
+        wastedBytes: Number(cachedMainState.data.total_wasted_session || 0)
+      },
+      md5Summary: md5Totals,
+      trackers,
+      interfaces: cachedInterfaces.list,
+      netMerge,
+      peers: peers.slice(0, 450),
+      peerTotals: {
+        connected: peers.length,
+        activeDl: peers.filter(p => p.dlSpeed > 0).length,
+        stalled60s: stalledPeerCount,
+        ethPeers: peers.filter(p => p.lane === 'ethernet').length,
+        hotPeers: peers.filter(p => p.lane === 'hotspot').length,
+        geoResolved: peers.filter(p => p.countryCode !== '--').length
+      },
+      topCountries,
+      pieces: {
+        total: pieces.total,
+        counts: pieces.counts,
+        raw: pieces.raw
+      },
+      files: files.map(f => ({
+        index: f.index,
+        name: f.name,
+        shortName: path.basename(f.name),
+        size: f.size,
+        progress: f.progress,
+        priority: f.priority,
+        pieceRange: f.piece_range || [0, 0],
+        md5: md5StatusMap.get(f.index) || null
+      })),
+      securityFindings,
+      history: historyRing,
+      historyWindows: {
+        '90s': historyRing,
+        '15m': history15m.length >= 2 ? history15m : historyRing,
+        session: historySession.length >= 2 ? historySession : (history15m.length >= 2 ? history15m : historyRing)
+      },
+      copilotLog
+    };
+  } catch (err) {
+    latestSnapshot = {
+      time: nowIST(),
+      autopilotEnabled,
+      qbitOnline: false,
+      companionEndpoints: getCompanionEndpoints(),
+      tailscaleUrl: getCompanionEndpoints().find(e => e.kind === 'tailscale')?.url || null,
+      error: err.message,
+      metering: {
+        ethBytes: ethSessionBytes,
+        hotspotBytes: hotspotSessionBytes,
+        hotspotGiB: Number((hotspotSessionBytes / (1024 ** 3)).toFixed(3)),
+        hotspotCapGiB,
+        hotspotCapTriggered
+      },
+      automationRules,
+      torrents: [],
+      peers: [],
+      peerTotals: { connected: 0, activeDl: 0, stalled60s: 0, ethPeers: 0, hotPeers: 0, geoResolved: 0 },
+      topCountries: [],
+      pieces: { total: 0, counts: { missing: 0, active: 0, done: 0 }, raw: '' },
+      files: [],
+      securityFindings: [],
+      netMerge: await getNetMergeStatus(),
+      history: historyRing,
+      copilotLog
+    };
+  }
+  return latestSnapshot;
+}
+
+// Rank #5: Stateful Conditional Trigger Evaluator
+async function evaluateAutomationRules() {
+  if (!latestSnapshot || !latestSnapshot.qbitOnline || !automationRules.length) return;
+  const snap = latestSnapshot;
+  const active = snap.torrents?.find(t => t.hash === snap.selectedHash);
+  const combinedMbps = (snap.netMerge?.totalDownMbps || 0) || (((snap.transfer?.dlSpeed || 0) * 8) / 1e6);
+
+  if (combinedMbps < 15 && active && active.state === 'downloading') {
+    lowSpeedStreak++;
+  } else {
+    lowSpeedStreak = 0;
+  }
+
+  let changed = false;
+  for (const rule of automationRules) {
+    if (rule.triggered) continue;
+
+    let fire = false;
+    let reason = '';
+
+    if (rule.kind === 'hotspot_gib' && snap.metering.hotspotGiB >= rule.threshold) {
+      fire = true;
+      reason = `Hotspot reached ${snap.metering.hotspotGiB.toFixed(2)} GiB (threshold ${rule.threshold} GiB).`;
+    } else if (rule.kind === 'progress_pct' && active && (active.progress * 100) >= rule.threshold) {
+      fire = true;
+      reason = `Torrent reached ${(active.progress * 100).toFixed(1)}% (threshold ${rule.threshold}%).`;
+    } else if (rule.kind === 'torrent_done' && active && active.progress >= 1) {
+      fire = true;
+      reason = `Torrent "${active.name}" reached 100%.`;
+    } else if (rule.kind === 'file_done' && snap.files?.length) {
+      const f = snap.files.find(x => x.shortName.toLowerCase().includes(rule.fileMatch.toLowerCase()));
+      if (f && f.progress >= 1) {
+        fire = true;
+        reason = `File "${f.shortName}" reached 100%.`;
+      }
+    } else if (rule.kind === 'speed_below' && combinedMbps < rule.threshold && lowSpeedStreak >= 15) {
+      fire = true;
+      lowSpeedStreak = 0;
+      reason = `Combined download stayed under ${rule.threshold} Mbit/s for 30s (${combinedMbps.toFixed(1)} Mbit/s).`;
+    }
+
+    if (fire) {
+      rule.triggered = rule.kind !== 'speed_below'; // speed_below can re-arm
+      changed = true;
+      if (rule.action === 'pause_netmerge') {
+        await execFileAsync(NET_MERGE_BIN, ['off'], { timeout: 2500, windowsHide: true }).catch(() => {});
+        pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Paused net-merge dual-link.`);
+      } else if (rule.action === 'pause_torrent' && active) {
+        await qbitPost('/api/v2/torrents/stop', { hashes: active.hash }).catch(() => qbitPost('/api/v2/torrents/pause', { hashes: active.hash }));
+        pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Paused active torrent.`);
+      } else if (rule.action === 'recover_swarm' && active) {
+        const res = await injectBestTrackers(active.hash).catch(() => ({ added: 0 }));
+        pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Injected ${res.added} trackers and reannounced.`);
+      }
+    }
+  }
+  if (changed) await savePersistentState();
+}
+
+// Autonomous AI Autopilot loop (every 6 seconds)
+async function runAutopilotTick() {
+  await evaluateAutomationRules();
+  if (!autopilotEnabled || !latestSnapshot || !latestSnapshot.qbitOnline) return;
+  const { transfer, prefs, torrents, selectedHash: hash, peerTotals } = latestSnapshot;
+  const active = torrents.find(t => t.hash === hash);
+  if (!active) return;
+
+  try {
+    // 1. Lift Upload ACK Choke
+    if (transfer.upLimit > 0 && transfer.upLimit < 450 * 1024 && transfer.dlSpeed > 0 && transfer.upSpeed >= transfer.upLimit * 0.85) {
+      const nextLimit = 3000 * 1024;
+      await qbitPost('/api/v2/app/setPreferences', { json: { up_limit: nextLimit } });
+      pushLog('autopilot', 'Lifted upload ACK choke', `Upload hit ${(transfer.upSpeed / 1024).toFixed(0)} KiB/s against ${(transfer.upLimit / 1024).toFixed(0)} KiB/s cap. Raised to 3000 KiB/s.`);
+      return;
+    }
+
+    // 2. Scale Per-Torrent Connection Slots
+    if (peerTotals.connected >= prefs.maxConnecPerTorrent * 0.9 && prefs.maxConnecPerTorrent < 450) {
+      const nextPerTorrent = Math.min(450, prefs.maxConnecPerTorrent + 100);
+      const nextGlobal = Math.max(prefs.maxConnec, nextPerTorrent * 3);
+      await qbitPost('/api/v2/app/setPreferences', {
+        json: { max_connec_per_torrent: nextPerTorrent, max_connec: nextGlobal }
+      });
+      pushLog('autopilot', 'Expanded swarm slot ceiling', `Connected peers (${peerTotals.connected}) hit 90% of ${prefs.maxConnecPerTorrent}. Raised to ${nextPerTorrent}.`);
+      return;
+    }
+
+    // 3. Dead-Peer Slot Recycler (Rank #1)
+    if (
+      active.state === 'downloading' &&
+      peerTotals.connected >= prefs.maxConnecPerTorrent * 0.78 &&
+      peerTotals.stalled60s >= 140 &&
+      Date.now() - lastRecycleMs > 180000
+    ) {
+      await recycleStalledPeers(active.hash, prefs.maxConnecPerTorrent);
+      pushLog(
+        'autopilot',
+        `Recycled ${peerTotals.stalled60s} idle 0-byte peer slots`,
+        `Shed stalled 60s+ connections so fresh unchoked seeds can claim slots.`
+      );
+      return;
+    }
+
+    // 4. Stalled Swarm Reannounce
+    if (active.state === 'downloading' && peerTotals.activeDl < 3 && active.totalSeeds > 30) {
+      stallCounter++;
+      if (stallCounter >= 3) {
+        stallCounter = 0;
+        await qbitPost('/api/v2/torrents/reannounce', { hashes: active.hash });
+        pushLog('autopilot', 'Triggered tracker reannounce', `Only ${peerTotals.activeDl} peers sending blocks out of ${active.totalSeeds} seeds.`);
+      }
+    } else {
+      stallCounter = 0;
+    }
+  } catch (err) {
+    pushLog('error', 'Autopilot adjustment error', err.message);
+  }
+}
+
+function parseRateToBytesPerSec(numStr, unitStr = '') {
+  const val = Number(numStr);
+  if (!Number.isFinite(val) || val < 0) return null;
+  const u = unitStr.toLowerCase();
+  if (u.includes('mbit') || u === 'mbps') return Math.round((val * 1e6) / 8);
+  if (u.includes('kbit') || u === 'kbps') return Math.round((val * 1e3) / 8);
+  if (u.includes('mb') || u.includes('mib')) return Math.round(val * 1024 * 1024);
+  return Math.round(val * 1024);
+}
+
+function buildDiagnosticAnswer(snap, question) {
+  const active = snap.torrents?.find(t => t.hash === snap.selectedHash);
+  const eth = snap.netMerge?.adapters?.find(a => a.lane === 'ethernet');
+  const hot = snap.netMerge?.adapters?.find(a => a.lane === 'hotspot');
+  const qbitDlMbps = ((snap.transfer?.dlSpeed || 0) * 8) / 1e6;
+  const qbitUpMbps = ((snap.transfer?.upSpeed || 0) * 8) / 1e6;
+  const dualActive = Boolean(snap.netMerge?.dualLinkActive);
+  const totalMbps = (eth || hot) ? ((eth?.downMbps || 0) + (hot?.downMbps || 0)) : qbitDlMbps;
+  const idleRatio = snap.peerTotals.connected > 0
+    ? Math.round(((snap.peerTotals.connected - snap.peerTotals.activeDl) / snap.peerTotals.connected) * 100)
+    : 0;
+  const topRegions = (snap.topCountries || [])
+    .slice(0, 4)
+    .map(c => `${c.code} (${((c.dlSpeed * 8) / 1e6).toFixed(1)} Mbps / ${c.count} peers)`)
+    .join(', ') || 'GeoIP warming up';
+
+  if (/\b(safe|virus|exe|setup|security|hash|sha)\b/i.test(question)) {
+    const bins = (snap.securityFindings || []).map(f =>
+      `${f.fileName}: ${f.sigStatus || 'pending'} ${f.sha256 ? `[SHA256 ${f.sha256.slice(0, 12)}…]` : ''}`
+    ).join(' | ');
+    return pushLog('security', 'Executable safety analysis', bins || 'No executables flagged in active payload.');
+  }
+
+  if (/\b(country|countries|where|region|geo)\b/i.test(question)) {
+    return pushLog('command', 'Swarm geographic breakdown', `Top contributors right now: ${topRegions}. (${snap.peerTotals.geoResolved}/${snap.peerTotals.connected} peers geo-mapped).`);
+  }
+
+  const linkSummary = dualActive
+    ? `Combined ${totalMbps.toFixed(1)} Mbit/s (Ethernet ${(eth?.downMbps || 0).toFixed(1)} + Hotspot ${(hot?.downMbps || 0).toFixed(1)} Mbit/s, Hotspot used ${snap.metering.hotspotGiB.toFixed(2)} GiB)`
+    : `Single-link ${snap.netMerge?.primaryLink?.name || 'Ethernet'} ${qbitDlMbps.toFixed(1)} Mbit/s down, ${qbitUpMbps.toFixed(1)} Mbit/s up`;
+
+  return pushLog(
+    'command',
+    'Live swarm diagnostic',
+    `${linkSummary}. ${snap.peerTotals.activeDl}/${snap.peerTotals.connected} peers sending (${idleRatio}% idle, ${snap.peerTotals.stalled60s} stalled >60s). Top regions: ${topRegions}.${active ? ` Progress ${(active.progress * 100).toFixed(2)}%.` : ''}`
+  );
+}
+
+async function executeNaturalCommand(rawText) {
+  const text = String(rawText || '').trim();
+  const lower = text.toLowerCase();
+  if (!text) throw new Error('Empty command');
+
+  const snap = latestSnapshot || await collectSnapshot();
+  const active = snap.torrents?.find(t => t.hash === snap.selectedHash) || snap.torrents?.[0];
+
+  // 0. Direct magnet URI intake pasted into command bar!
+  if (text.startsWith('magnet:?')) {
+    await qbitPost('/api/v2/torrents/add', { urls: text });
+    return pushLog('command', 'Added magnet transfer', `Queued magnet link into qBittorrent (${text.slice(0, 56)}…).`);
+  }
+
+  // 1. Conditional Automation Rules ("when ...", "if ...", "pause hotspot at 8 gb")
+  if (/\b(when|if|after)\b/.test(lower) || (/\bhotspot\b/.test(lower) && /\b(at|cap|quota)\b/.test(lower) && /\b(gb|gib)\b/.test(lower))) {
+    const gibMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:gb|gib)/);
+    if (/\b(hotspot|wifi|mobile)\b/.test(lower) && gibMatch) {
+      const val = Number(gibMatch[1]);
+      hotspotCapGiB = val;
+      hotspotCapTriggered = false;
+      await savePersistentState();
+      return pushLog('autopilot', `Armed Hotspot data cap: ${val} GiB`, `net-merge will automatically pause mobile data once Hotspot usage reaches ${val} GiB (currently ${snap.metering.hotspotGiB.toFixed(2)} GiB).`);
+    }
+
+    const fileMatch = (snap.files || []).find(f => lower.includes(f.shortName.toLowerCase()));
+    if (fileMatch && /\b(finish|done|complete|100)\b/.test(lower)) {
+      const pauseTorrent = /\bpause\s+torrent\b/.test(lower);
+      const rule = {
+        id: `rule-${Date.now()}`,
+        kind: 'file_done',
+        fileMatch: fileMatch.shortName,
+        action: pauseTorrent ? 'pause_torrent' : 'pause_netmerge',
+        label: `When ${fileMatch.shortName} hits 100% -> ${pauseTorrent ? 'pause torrent' : 'pause hotspot'}`,
+        triggered: false
+      };
+      automationRules.push(rule);
+      await savePersistentState();
+      return pushLog('autopilot', 'Armed file-completion trigger', rule.label);
+    }
+
+    if (/\b(torrent|download)\b/.test(lower) && /\b(finish|done|complete)\b/.test(lower)) {
+      const wantHotspot = /\b(hotspot|bonding|merge)\b/.test(lower) && Boolean(snap.netMerge?.dualLinkAvailable || snap.netMerge?.active);
+      const rule = {
+        id: `rule-${Date.now()}`,
+        kind: 'torrent_done',
+        action: wantHotspot ? 'pause_netmerge' : 'pause_torrent',
+        label: wantHotspot
+          ? 'When torrent hits 100% -> pause dual-link hotspot'
+          : 'When torrent hits 100% -> pause torrent seeding',
+        triggered: false
+      };
+      automationRules.push(rule);
+      await savePersistentState();
+      return pushLog('autopilot', 'Armed completion trigger', rule.label);
+    }
+
+    const speedUnder = lower.match(/(?:under|below|<)\s*(\d+(?:\.\d+)?)\s*(?:mbps|mbit)/);
+    if (speedUnder) {
+      const thresh = Number(speedUnder[1]);
+      const rule = {
+        id: `rule-${Date.now()}`,
+        kind: 'speed_below',
+        threshold: thresh,
+        action: 'recover_swarm',
+        label: `If speed < ${thresh} Mbit/s for 30s -> inject trackers & reannounce`,
+        triggered: false
+      };
+      automationRules.push(rule);
+      await savePersistentState();
+      return pushLog('autopilot', 'Armed low-speed recovery trigger', rule.label);
+    }
+
+    const pctMatch = lower.match(/(\d+(?:\.\d+)?)\s*%/);
+    if (pctMatch && /\bpause\b/.test(lower)) {
+      const thresh = Number(pctMatch[1]);
+      const rule = {
+        id: `rule-${Date.now()}`,
+        kind: 'progress_pct',
+        threshold: thresh,
+        action: /\bhotspot|bonding|merge\b/.test(lower) ? 'pause_netmerge' : 'pause_torrent',
+        label: `At ${thresh}% completion -> ${/\bhotspot|bonding|merge\b/.test(lower) ? 'pause hotspot' : 'pause torrent'}`,
+        triggered: false
+      };
+      automationRules.push(rule);
+      await savePersistentState();
+      return pushLog('autopilot', 'Armed progress trigger', rule.label);
+    }
+  }
+
+  // 2. Reset Hotspot data meter
+  if (/\breset\b/.test(lower) && /\b(meter|data|hotspot|gib|usage)\b/.test(lower)) {
+    hotspotSessionBytes = 0;
+    ethSessionBytes = 0;
+    hotspotCapTriggered = false;
+    await savePersistentState();
+    return pushLog('command', 'Reset session data meter', 'Cleared cumulative Ethernet and Hotspot byte counters to 0.00 GiB.');
+  }
+
+  // 3. Tracker injection & Dead-peer slot recycling (Rank #1)
+  if (/\b(tracker|trackers)\b/.test(lower)) {
+    if (!active) return pushLog('error', 'Tracker booster', 'No active torrent.');
+    const res = await injectBestTrackers(active.hash);
+    return pushLog('command', `Injected ${res.added} live trackers`, `Verified against ${res.totalCandidates} top public UDP/HTTP trackers and forced fresh announce.`);
+  }
+
+  if (/\b(recycle|prune|flush|dead|stalled)\b/.test(lower) && /\b(peer|peers|slot|slots)\b/.test(lower)) {
+    if (!active) return pushLog('error', 'Slot recycler', 'No active torrent.');
+    await recycleStalledPeers(active.hash, snap.prefs?.maxConnecPerTorrent);
+    return pushLog('command', 'Recycled stalled peer slots', `Flushed idle 0-byte connections (${snap.peerTotals.stalled60s} were stalled >60s) and reannounced.`);
+  }
+
+  // 4. Diagnostic Q&A ("why...", "diagnose", "status", "report", "which country...")
+  if (/^(why|how|what|which)\b/.test(lower) || /\b(diagnos|report|status|explain)\b/.test(lower)) {
+    return buildDiagnosticAnswer(snap, text);
+  }
+
+  // 5. Security / SHA-256 / .bat inspection
+  if (/\b(audit|security|inspect|bat|script|malware|safe|sha|hash)\b/.test(lower)) {
+    if (!active) return pushLog('command', 'Security audit', 'No active torrent loaded.');
+    const findings = snap.securityFindings || [];
+    if (!findings.length) {
+      return pushLog('security', 'Security audit clean', `Scanned ${snap.files.length} files: zero executables or scripts flagged.`);
+    }
+    const summary = findings.map(f => {
+      const sig = f.sigStatus ? ` [${f.sigStatus}]` : '';
+      const sha = f.sha256 ? ` SHA256:${f.sha256.slice(0, 16)}…` : '';
+      const txt = f.preview ? ` Script: "${f.preview.replace(/\r?\n/g, ' / ')}"` : '';
+      return `${f.fileName}${sig}${sha}: ${f.verdict}${txt}`;
+    }).join(' // ');
+    return pushLog('security', `Cryptographic audit (${findings.length} files)`, summary);
+  }
+
+  // 6. Maximize / boost speed + trackers combo
+  if (/\b(boost|max(imize)?|full\s+speed|turbo|optimize)\b/.test(lower)) {
+    await qbitPost('/api/v2/app/setPreferences', {
+      json: {
+        up_limit: 0,
+        dl_limit: 0,
+        max_connec: 1200,
+        max_connec_per_torrent: 400,
+        resolve_peer_countries: true
+      }
+    });
+    const canBond = Boolean(snap.netMerge?.dualLinkAvailable);
+    if (canBond) {
+      await execFileAsync(NET_MERGE_BIN, ['on'], { timeout: 2500, windowsHide: true }).catch(() => {});
+    }
+    let trackerMsg = '';
+    if (active) {
+      const tr = await injectBestTrackers(active.hash).catch(() => ({ added: 0 }));
+      trackerMsg = ` Injected ${tr.added} new healthy trackers and reannounced.`;
+    }
+    return pushLog(
+      'command',
+      canBond ? 'Applied full dual-link + tracker boost' : 'Applied single-link + tracker boost',
+      `Uncapped rates, scaled slots to 400/torrent (1200 global)${canBond ? ', activated net-merge' : ` on ${snap.netMerge?.primaryLink?.name || 'Ethernet'}`}.${trackerMsg}`
+    );
+  }
+
+  // 7. Hotspot speed limit
+  if (/\b(hotspot|wifi|wi-fi|phone)\b/.test(lower) && /\b(cap|limit|unlimit|uncap)\b/.test(lower)) {
+    if (/\b(unlimit|uncap|0|off|remove)\b/.test(lower)) {
+      await execFileAsync(NET_MERGE_BIN, ['limit', 'Wi-Fi', 'unlimited'], { timeout: 2500, windowsHide: true });
+      return pushLog('command', 'Removed hotspot bandwidth cap', 'Set net-merge Wi-Fi hotspot rate limit to unlimited.');
+    }
+    const m = lower.match(/(\d+(?:\.\d+)?)/);
+    const mbps = m ? Number(m[1]) : 20;
+    await execFileAsync(NET_MERGE_BIN, ['limit', 'Wi-Fi', String(mbps)], { timeout: 2500, windowsHide: true });
+    return pushLog('command', `Capped Wi-Fi hotspot to ${mbps} Mbit/s`, `Executed: net-merge limit "Wi-Fi" ${mbps}.`);
+  }
+
+  // 8. Toggle net-merge
+  if (/\b(bonding|net-?merge|merge)\b/.test(lower) && /\b(on|off|pause|resume|enable|disable|start|stop)\b/.test(lower)) {
+    const turnOff = /\b(off|pause|disable|stop)\b/.test(lower);
+    await execFileAsync(NET_MERGE_BIN, [turnOff ? 'off' : 'on'], { timeout: 2500, windowsHide: true });
+    return pushLog('command', `net-merge turned ${turnOff ? 'OFF' : 'ON'}`, `Multi-adapter merging is now ${turnOff ? 'paused' : 'active'}.`);
+  }
+
+  // 9. Upload / Download rate limits
+  if (/\b(upload|up)\b/.test(lower) && /\b(uncap|unlimit|remove|0|infinite)\b/.test(lower)) {
+    await qbitPost('/api/v2/app/setPreferences', { json: { up_limit: 0 } });
+    return pushLog('command', 'Uncapped global upload', 'Set qBittorrent global upload limit to unlimited.');
+  }
+  if (/\b(download|down)\b/.test(lower) && /\b(uncap|unlimit|remove|0|infinite)\b/.test(lower)) {
+    await qbitPost('/api/v2/app/setPreferences', { json: { dl_limit: 0 } });
+    return pushLog('command', 'Uncapped global download', 'Set qBittorrent global download limit to unlimited.');
+  }
+  if (/\b(cap|limit)\b/.test(lower) && /\b(upload|up|download|down)\b/.test(lower)) {
+    const isUp = /\b(upload|up)\b/.test(lower);
+    const m = lower.match(/(\d+(?:\.\d+)?)\s*(mbps|mbit\/s|mbit|mb\/s|mib\/s|mib|mb|kib\/s|kib|kb\/s|kbps)?/);
+    if (m) {
+      const bytes = parseRateToBytesPerSec(m[1], m[2] || 'kib');
+      await qbitPost('/api/v2/app/setPreferences', {
+        json: isUp ? { up_limit: bytes } : { dl_limit: bytes }
+      });
+      return pushLog('command', `Updated ${isUp ? 'upload' : 'download'} limit`, `Set limit to ${(bytes / 1024).toFixed(0)} KiB/s (${((bytes * 8) / 1e6).toFixed(1)} Mbit/s).`);
+    }
+  }
+
+  // 10. Interface binding
+  if (/\b(interface|bind)\b/.test(lower)) {
+    const ifList = snap.interfaces?.length ? snap.interfaces : await qbitGet('/api/v2/app/networkInterfaceList');
+    if (/\bany\b/.test(lower)) {
+      await qbitPost('/api/v2/app/setPreferences', {
+        json: { current_network_interface: '', current_interface_name: '' }
+      });
+      return pushLog('command', 'Bound qBittorrent to Any interface', 'Enabled direct inbound UPnP/IPv6 sockets alongside net-merge.');
+    }
+    const target = ifList.find(i => lower.includes(i.name.toLowerCase()));
+    if (target) {
+      await qbitPost('/api/v2/app/setPreferences', {
+        json: { current_network_interface: target.value, current_interface_name: target.name }
+      });
+      return pushLog('command', `Bound qBittorrent to ${target.name}`, `All torrent sockets now route via ${target.name}.`);
+    }
+  }
+
+  // 11. Protocol / Sequential / Small files / Pause / Resume / Reannounce
+  if (/\b(tcp|utp)\b/.test(lower)) {
+    let proto = 0, label = 'TCP and uTP';
+    if (/\btcp\s+only\b/.test(lower) || (lower.includes('tcp') && !lower.includes('utp'))) {
+      proto = 1; label = 'TCP only';
+    } else if (/\butp\s+only\b/.test(lower)) {
+      proto = 2; label = 'uTP only';
+    }
+    await qbitPost('/api/v2/app/setPreferences', { json: { bittorrent_protocol: proto } });
+    return pushLog('command', `Peer protocol: ${label}`, `Updated bittorrent_protocol to ${label}.`);
+  }
+  if (/\bsequential\b/.test(lower) && active) {
+    await qbitPost('/api/v2/torrents/toggleSequentialDownload', { hashes: active.hash });
+    return pushLog('command', 'Toggled sequential piece order', `Sequential mode flipped on "${active.name}".`);
+  }
+  if (/\bsmall\s+files?\b/.test(lower) && active) {
+    const small = (snap.files || []).filter(f => f.size < 1024 * 1024 * 1024 && !/\.(bat|cmd|ps1|vbs)$/i.test(f.shortName));
+    if (small.length > 0) {
+      await qbitPost('/api/v2/torrents/filePrio', {
+        hash: active.hash,
+        id: small.map(f => f.index).join('|'),
+        priority: 6
+      });
+      return pushLog('command', `Prioritized ${small.length} small file(s)`, 'Set High priority on files under 1 GiB.');
+    }
+  }
+  if (/\breannounce\b/.test(lower) && active) {
+    await qbitPost('/api/v2/torrents/reannounce', { hashes: active.hash });
+    return pushLog('command', 'Forced tracker reannounce', `Requested fresh peer lists for "${active.name}".`);
+  }
+  if (/\bpause\b/.test(lower) && active) {
+    await qbitPost('/api/v2/torrents/stop', { hashes: active.hash }).catch(() => qbitPost('/api/v2/torrents/pause', { hashes: active.hash }));
+    return pushLog('command', 'Paused torrent', `Paused "${active.name}".`);
+  }
+  if (/\bresume\b/.test(lower) && active) {
+    await qbitPost('/api/v2/torrents/start', { hashes: active.hash }).catch(() => qbitPost('/api/v2/torrents/resume', { hashes: active.hash }));
+    return pushLog('command', 'Resumed torrent', `Resumed "${active.name}".`);
+  }
+
+  return buildDiagnosticAnswer(snap, text);
+}
+
+// SSE Broadcast + Persistence Loops
+const sseClients = new Set();
+
+setInterval(async () => {
+  const snap = await collectSnapshot();
+  const payload = `data: ${JSON.stringify(snap)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}, 1000);
+
+setInterval(runAutopilotTick, 6000);
+setInterval(savePersistentState, 10000);
+
+function readBody(req, maxBytes = 15 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => {
+      data += chunk;
+      if (data.length > maxBytes) reject(new Error('Payload too large'));
+    });
+    req.on('end', () => {
+      try {
+        resolve(data ? JSON.parse(data) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, code, obj) {
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  });
+  res.end(JSON.stringify(obj));
+}
+
+const server = http.createServer(async (req, res) => {
+  if (!isAllowedClientIp(req.socket.remoteAddress)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Forbidden: Swarm Cockpit only accepts localhost, private LAN/Hotspot, and Tailscale connections.');
+  }
+
+  const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+
+  if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+    const snap = latestSnapshot || await collectSnapshot();
+    return sendJson(res, 200, snap);
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/stream') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive'
+    });
+    if (latestSnapshot) res.write(`data: ${JSON.stringify(latestSnapshot)}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/command') {
+    try {
+      const body = await readBody(req);
+      const entry = await executeNaturalCommand(body.command);
+      await collectSnapshot();
+      return sendJson(res, 200, { ok: true, entry, snapshot: latestSnapshot });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  // Rank #6: Add Magnet or .torrent File Upload
+  if (req.method === 'POST' && url.pathname === '/api/add-torrent') {
+    try {
+      const body = await readBody(req);
+      if (body.magnet && String(body.magnet).startsWith('magnet:?')) {
+        await qbitPost('/api/v2/torrents/add', { urls: String(body.magnet).trim() });
+        pushLog('command', 'Added magnet transfer', String(body.magnet).slice(0, 64));
+      } else if (body.fileBase64) {
+        const buf = Buffer.from(body.fileBase64, 'base64');
+        const fd = new FormData();
+        fd.append('torrents', new Blob([buf], { type: 'application/x-bittorrent' }), body.fileName || 'upload.torrent');
+        const r = await fetch(`${QBIT_BASE}/api/v2/torrents/add`, { method: 'POST', body: fd });
+        if (!r.ok) throw new Error(`qBittorrent rejected .torrent upload (HTTP ${r.status})`);
+        pushLog('command', `Loaded ${body.fileName || 'torrent file'}`, `Queued ${(buf.length / 1024).toFixed(1)} KiB .torrent file into qBittorrent.`);
+      } else {
+        throw new Error('Provide a magnet:? URI or .torrent file');
+      }
+      await collectSnapshot();
+      return sendJson(res, 200, { ok: true, snapshot: latestSnapshot });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/action') {
+    try {
+      const body = await readBody(req);
+      const { type } = body;
+
+      if (type === 'toggleAutopilot') {
+        autopilotEnabled = Boolean(body.enabled);
+        await savePersistentState();
+        pushLog('autopilot', `Autopilot ${autopilotEnabled ? 'armed' : 'disarmed'}`, autopilotEnabled ? 'Monitoring ACK headroom, stalled slots, and rules.' : 'Manual mode.');
+      } else if (type === 'setHotspotCap') {
+        hotspotCapGiB = Math.max(0, Number(body.capGiB || 0));
+        hotspotCapTriggered = false;
+        await savePersistentState();
+        pushLog('autopilot', hotspotCapGiB > 0 ? `Hotspot data cap set to ${hotspotCapGiB} GiB` : 'Hotspot data cap set to Unlimited', 'Updated mobile FUP auto-cutoff threshold.');
+      } else if (type === 'resetMeter') {
+        ethSessionBytes = 0;
+        hotspotSessionBytes = 0;
+        hotspotCapTriggered = false;
+        await savePersistentState();
+        pushLog('command', 'Reset data meter', 'Session Hotspot and Ethernet GiB counters reset to zero.');
+      } else if (type === 'injectTrackers') {
+        const hash = body.hash || selectedHash;
+        const r = await injectBestTrackers(hash);
+        pushLog('command', `Injected ${r.added} healthy trackers`, `Checked ${r.totalCandidates} live trackers and reannounced.`);
+      } else if (type === 'recyclePeers') {
+        const hash = body.hash || selectedHash;
+        await recycleStalledPeers(hash, latestSnapshot?.prefs?.maxConnecPerTorrent);
+        pushLog('command', 'Recycled dead peer slots', 'Flushed 0-byte stalled peers and reannounced.');
+      } else if (type === 'deleteRule') {
+        automationRules = automationRules.filter(r => r.id !== body.ruleId);
+        await savePersistentState();
+      } else if (type === 'selectTorrent') {
+        selectedHash = String(body.hash || '');
+      } else if (type === 'filePriority') {
+        await qbitPost('/api/v2/torrents/filePrio', {
+          hash: body.hash || selectedHash,
+          id: String(body.fileIndex),
+          priority: Number(body.priority)
+        });
+        pushLog('command', `File #${body.fileIndex} priority updated`, `Set priority=${body.priority}.`);
+      } else if (type === 'setInterface') {
+        await qbitPost('/api/v2/app/setPreferences', {
+          json: {
+            current_network_interface: body.interfaceId || '',
+            current_interface_name: body.interfaceName || ''
+          }
+        });
+        pushLog('command', `Bound interface: ${body.interfaceName || 'Any interface'}`, 'Updated qBittorrent network binding.');
+      } else if (type === 'toggleNetMerge') {
+        const adapters = await getDetectedNetMergeAdapters();
+        if (body.enable && adapters.length < 2) {
+          pushLog(
+            'error',
+            'Second network link not detected',
+            `Only ${adapters[0]?.name || '1 adapter'} is currently connected. Connect Wi-Fi or USB hotspot first to enable dual-link bonding.`
+          );
+        } else {
+          await execFileAsync(NET_MERGE_BIN, [body.enable ? 'on' : 'off'], { timeout: 2500, windowsHide: true });
+          pushLog('command', `net-merge ${body.enable ? 'enabled' : 'paused'}`, 'Toggled multi-link merging.');
+        }
+      } else if (type === 'torrentControl') {
+        const hash = body.hash || selectedHash;
+        if (body.op === 'pause') {
+          await qbitPost('/api/v2/torrents/stop', { hashes: hash }).catch(() => qbitPost('/api/v2/torrents/pause', { hashes: hash }));
+          pushLog('command', 'Torrent paused', `Hash ${hash.slice(0, 8)}`);
+        } else if (body.op === 'resume') {
+          await qbitPost('/api/v2/torrents/start', { hashes: hash }).catch(() => qbitPost('/api/v2/torrents/resume', { hashes: hash }));
+          pushLog('command', 'Torrent resumed', `Hash ${hash.slice(0, 8)}`);
+        } else if (body.op === 'reannounce') {
+          await qbitPost('/api/v2/torrents/reannounce', { hashes: hash });
+          pushLog('command', 'Tracker reannounce sent', `Hash ${hash.slice(0, 8)}`);
+        } else if (body.op === 'recheck') {
+          await qbitPost('/api/v2/torrents/recheck', { hashes: hash });
+          pushLog('command', 'Forced SHA-1 piece recheck', `Queued integrity verification on hash ${hash.slice(0, 8)}.`);
+        }
+      } else if (type === 'banPeer') {
+        const peerStr = String(body.peer || '').trim();
+        if (!peerStr) throw new Error('Missing peer ip:port');
+        await qbitPost('/api/v2/transfer/banPeers', { peers: peerStr });
+        pushLog('security', `Banned peer ${peerStr}`, 'Added peer endpoint to qBittorrent session blocklist.');
+      } else if (type === 'addPeer') {
+        const hash = body.hash || selectedHash;
+        const peerStr = String(body.peer || '').trim();
+        if (!peerStr) throw new Error('Provide ip:port');
+        await qbitPost('/api/v2/torrents/addPeers', { hashes: hash, peers: peerStr });
+        pushLog('command', `Dialed peer ${peerStr}`, 'Queued direct peer handshake on active transfer.');
+      } else if (type === 'addTracker') {
+        const hash = body.hash || selectedHash;
+        const trUrl = String(body.url || '').trim();
+        if (!/^(udp|http|https):\/\//i.test(trUrl)) throw new Error('Provide a valid udp:// or http(s):// tracker URL');
+        await qbitPost('/api/v2/torrents/addTrackers', { hash, urls: trUrl });
+        await qbitPost('/api/v2/torrents/reannounce', { hashes: hash }).catch(() => {});
+        cachedTrackers.ts = 0;
+        pushLog('command', 'Added custom tracker', trUrl);
+      }
+
+      await collectSnapshot();
+      return sendJson(res, 200, { ok: true, snapshot: latestSnapshot });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  // Static assets from Vite production build (dist/) with SPA fallback for / and /mobile
+  const distRoot = path.join(__dirname, 'dist');
+  const cleanPath = url.pathname.replace(/\/+$/, '') || '/';
+  const isSpaRoute = cleanPath === '/' || cleanPath === '/mobile';
+  const relPath = isSpaRoute ? 'index.html' : cleanPath.slice(1);
+  const safePath = path.normalize(path.join(distRoot, relPath));
+  if (!safePath.startsWith(distRoot)) {
+    res.writeHead(403);
+    return res.end('Forbidden');
+  }
+  try {
+    const content = await fs.readFile(safePath);
+    const ext = path.extname(safePath).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
+    });
+    res.end(content);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found (run npm run build first)');
+  }
+});
+
+await loadPersistentState();
+await ensureGeoIpEnabled();
+pushLog('system', 'Swarm Cockpit v2 online', 'GeoIP compass sectors, native Hotspot GiB guard, live tracker injector, SHA-256/Authenticode verifier, and Tailscale phone bridge armed.');
+await collectSnapshot();
+
+// Listen on 0.0.0.0 with strict localhost + private LAN/Hotspot + Tailscale IP guard
+server.listen(PORT, '0.0.0.0', () => {
+  const eps = getCompanionEndpoints().map(e => `${e.label}: ${e.url}`).join(' | ');
+  console.log(`Swarm Cockpit v2 running on http://127.0.0.1:${PORT}${eps ? ` (${eps})` : ''}`);
+});

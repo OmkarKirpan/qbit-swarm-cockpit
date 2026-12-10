@@ -1,0 +1,8 @@
+node_modules/
+dist/
+cockpit-state.json
+.taste-skill/
+.hallmark/
+*.log
+.DS_Store
+Thumbs.db
