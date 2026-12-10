@@ -55,19 +55,32 @@ function bchFormatBits(ecLevelBits, mask) {
 
 export function encodeQrMatrix(text) {
   const bytes = new TextEncoder().encode(text);
-  let size = 25, dataCw = 34, ecCw = 10, alignPos = 18;
-  if (bytes.length > 32 && bytes.length <= 53) {
-    size = 29; dataCw = 55; ecCw = 15; alignPos = 22;
-  } else if (bytes.length > 53) {
-    size = 33; dataCw = 80; ecCw = 20; alignPos = 26;
-  }
+  // Byte-mode QR versions 2–10 at error correction level L.
+  const layouts = [
+    [2, [34], 10, [6, 18]],
+    [3, [55], 15, [6, 22]],
+    [4, [80], 20, [6, 26]],
+    [5, [108], 26, [6, 30]],
+    [6, [68, 68], 18, [6, 34]],
+    [7, [78, 78], 20, [6, 22, 38]],
+    [8, [97, 97], 24, [6, 24, 42]],
+    [9, [116, 116], 30, [6, 26, 46]],
+    [10, [68, 68, 69, 69], 18, [6, 28, 50]]
+  ];
+  const layout = layouts.find(([version, blocks]) =>
+    bytes.length <= blocks.reduce((total, length) => total + length, 0) - (version < 10 ? 2 : 3)
+  );
+  if (!layout) return null;
+  const [version, blockSizes, ecCw, alignment] = layout;
+  const size = version * 4 + 17;
+  const dataCw = blockSizes.reduce((total, length) => total + length, 0);
 
   const bits = [];
   const pushBits = (val, len) => {
     for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
   };
   pushBits(0b0100, 4);
-  pushBits(bytes.length, 8);
+  pushBits(bytes.length, version < 10 ? 8 : 16);
   for (const b of bytes) pushBits(b, 8);
   const maxBits = dataCw * 8;
   for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
@@ -85,10 +98,23 @@ export function encodeQrMatrix(text) {
     padToggle = !padToggle;
   }
 
-  const ec = rsEncode(codewords, ecCw);
+  let blockOffset = 0;
+  const dataBlocks = blockSizes.map(length => {
+    const block = codewords.subarray(blockOffset, blockOffset + length);
+    blockOffset += length;
+    return block;
+  });
+  const eccBlocks = dataBlocks.map(block => rsEncode(block, ecCw));
   const allBits = [];
-  for (const b of codewords) for (let i = 7; i >= 0; i--) allBits.push((b >> i) & 1);
-  for (const b of ec) for (let i = 7; i >= 0; i--) allBits.push((b >> i) & 1);
+  for (const blocks of [dataBlocks, eccBlocks]) {
+    for (let i = 0; i < blocks.at(-1).length; i++) {
+      for (const block of blocks) {
+        if (i < block.length) {
+          for (let bit = 7; bit >= 0; bit--) allBits.push((block[i] >> bit) & 1);
+        }
+      }
+    }
+  }
 
   const grid = Array.from({ length: size }, () => new Int8Array(size).fill(-1));
   const reserved = Array.from({ length: size }, () => new Uint8Array(size));
@@ -104,7 +130,6 @@ export function encodeQrMatrix(text) {
     for (let r = -1; r <= 7; r++) {
       for (let c = -1; c <= 7; c++) {
         const inOuter = r >= 0 && r <= 6 && c >= 0 && c <= 6;
-        const onRing = r === 0 || r === 6 || c === 0 || c <= 6 && c === 6;
         const inCore = r >= 2 && r <= 4 && c >= 2 && c <= 4;
         setModule(top + r, left + c, inOuter && ((r === 0 || r === 6 || c === 0 || c === 6) || inCore));
       }
@@ -120,9 +145,29 @@ export function encodeQrMatrix(text) {
     setModule(i, 6, i % 2 === 0);
   }
 
-  for (let r = -2; r <= 2; r++) {
-    for (let c = -2; c <= 2; c++) {
-      setModule(alignPos + r, alignPos + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+  for (const row of alignment) {
+    for (const col of alignment) {
+      if ((row === 6 && (col === 6 || col === size - 7)) || (row === size - 7 && col === 6)) continue;
+      for (let r = -2; r <= 2; r++) {
+        for (let c = -2; c <= 2; c++) {
+          setModule(row + r, col + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+        }
+      }
+    }
+  }
+
+  if (version >= 7) {
+    let remainder = version << 12;
+    for (let i = 17; i >= 12; i--) {
+      if ((remainder >> i) & 1) remainder ^= 0x1f25 << (i - 12);
+    }
+    const versionBits = (version << 12) | remainder;
+    for (let i = 0; i < 18; i++) {
+      const a = size - 11 + i % 3;
+      const b = Math.floor(i / 3);
+      const bit = (versionBits >> i) & 1;
+      setModule(b, a, bit);
+      setModule(a, b, bit);
     }
   }
 
@@ -171,9 +216,10 @@ export function encodeQrMatrix(text) {
 }
 
 export function renderQrToCanvas(canvas, text, darkColor = '#000000', lightColor = '#ffffff') {
-  if (!canvas || !text) return;
+  if (!canvas || !text) return false;
   const matrix = encodeQrMatrix(text);
-  const quiet = 3;
+  if (!matrix) return false;
+  const quiet = 4;
   const modules = matrix.length + quiet * 2;
   const scale = 5;
   const px = modules * scale;
@@ -190,4 +236,5 @@ export function renderQrToCanvas(canvas, text, darkColor = '#000000', lightColor
       }
     }
   }
+  return true;
 }

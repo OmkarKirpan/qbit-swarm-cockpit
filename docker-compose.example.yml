@@ -1,0 +1,35 @@
+services:
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      WEBUI_PORT: "8080"
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - ./qbit-config:/config
+      - /path/to/downloads:/downloads
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+
+  cockpit:
+    image: ghcr.io/OWNER/qbit-swarm-cockpit:latest
+    build: .
+    environment:
+      QBIT_URL: http://qbittorrent:8080
+      # Alternatively, enable qBittorrent's "Bypass authentication for clients in
+      # whitelisted IP subnets" for the dedicated Docker subnet and omit QBIT_PASS.
+      QBIT_USER: ${QBIT_USER:-admin}
+      QBIT_PASS: ${QBIT_PASS:-}
+      # Required: anyone who can reach port 4777 can otherwise control qBittorrent.
+      COCKPIT_TOKEN: ${COCKPIT_TOKEN:?Set COCKPIT_TOKEN in .env (e.g. openssl rand -hex 24)}
+      TZ: ${TZ:-Etc/UTC}
+      # Address phones use for the /mobile QR pairing link (the container's own IP is unreachable).
+      PUBLIC_URL: ${PUBLIC_URL:-http://192.168.1.10:4777}
+    volumes:
+      - /path/to/downloads:/downloads:ro
+      - ./cockpit-data:/data
+    ports:
+      - "4777:4777"
+    restart: unless-stopped

@@ -46,6 +46,7 @@ function findNetMerge() {
     : (process.env.PATH || '').split(path.delimiter).filter(Boolean)
       .flatMap(dir => names.map(file => path.resolve(dir.replace(/^"(.*)"$/, '$1'), file)));
   if (!override && win) candidates.unshift(WIN_DEFAULT_NET_MERGE);
+  if (override && win && !isPath) candidates.unshift(...names.map(file => path.resolve(file)));
   for (const candidate of candidates) {
     try {
       if (!statSync(candidate).isFile()) continue;
@@ -63,9 +64,13 @@ function runNetMerge(args) {
   return execFileAsync(NET_MERGE_BIN, args, { timeout: 2500, windowsHide: true });
 }
 
+function isWindowsPath(value) {
+  return /^[a-z]:|^\\\\/i.test(value);
+}
+
 function mapTorrentPath(diskPath) {
   for (const [from, to] of PATH_MAP) {
-    const windows = /^[a-z]:|^\\\\/i.test(from);
+    const windows = isWindowsPath(from);
     const normalize = windows ? value => value.replace(/\\/g, '/').toLowerCase() : value => value;
     const prefix = normalize(from).replace(/\/+$/, '');
     const input = normalize(diskPath);
@@ -80,7 +85,8 @@ function mapTorrentPath(diskPath) {
 function torrentFilePath(torrent, file) {
   const savePath = torrent.save_path || '';
   if (!PATH_MAP.length || !savePath) return path.join(savePath, ...file.name.split('/'));
-  return path.normalize(mapTorrentPath(`${savePath.replace(/[\\/]+$/, '')}/${file.name}`));
+  const sourcePaths = isWindowsPath(savePath) ? path.win32 : path.posix;
+  return path.normalize(mapTorrentPath(sourcePaths.join(savePath, file.name)));
 }
 
 const MIME_TYPES = {
@@ -378,7 +384,35 @@ async function savePersistentState() {
   }
 }
 
+// PUBLIC_URL: comma-separated origins phones should use (e.g. "http://192.168.1.10:4777,https://cockpit.tail1234.ts.net").
+// Inside Docker the auto-detected interface IP is the container's, which phones cannot reach.
+const PUBLIC_ENDPOINTS = (process.env.PUBLIC_URL || '').split(',').map(entry => entry.trim()).filter(Boolean).map((entry, i) => {
+  let parsed;
+  try {
+    parsed = new URL(entry);
+  } catch {
+    throw new Error(`Invalid PUBLIC_URL entry: ${entry}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`PUBLIC_URL must be http(s): ${entry}`);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  const p = host.split('.').map(Number);
+  const isTailscale = host.endsWith('.ts.net') || (p.length === 4 && p[0] === 100 && p[1] >= 64 && p[1] <= 127);
+  return {
+    id: `public-${i}`,
+    kind: isTailscale ? 'tailscale' : 'lan',
+    label: `${isTailscale ? 'Tailscale' : 'Public URL'} (${parsed.host})`,
+    ifName: 'PUBLIC_URL',
+    ip: host,
+    url: `${parsed.origin}/mobile`,
+    desktopUrl: parsed.origin,
+    hint: isTailscale
+      ? 'Works anywhere when Tailscale is connected on your phone.'
+      : 'Configured with PUBLIC_URL. Open from any device that can reach this address.'
+  };
+});
+
 function getCompanionEndpoints() {
+  if (PUBLIC_ENDPOINTS.length) return PUBLIC_ENDPOINTS;
   const now = Date.now();
   if (now - cachedCompanionEndpoints.ts < 10000 && cachedCompanionEndpoints.list.length > 0) {
     return cachedCompanionEndpoints.list;
@@ -487,6 +521,7 @@ function isAllowedHostHeader(hostHeader = '') {
   const host = extractHostname(hostHeader);
   if (!host) return false;
   if (host === 'localhost') return true;
+  if (PUBLIC_ENDPOINTS.some(endpoint => endpoint.ip.toLowerCase() === host)) return true;
   if (TRUSTED_HOSTS.some(pattern => pattern.startsWith('*.')
     ? host.endsWith(pattern.slice(1))
     : host === pattern)) return true;
@@ -519,7 +554,7 @@ function matchesCockpitToken(token) {
 }
 
 function isAuthenticated(req) {
-  const bearer = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  const bearer = req.headers.authorization?.match(/^Bearer +(.+)$/i)?.[1];
   if (matchesCockpitToken(bearer)) return true;
   const cookie = (req.headers.cookie || '').split(';').map(part => part.trim())
     .find(part => part.startsWith('cockpit_token='));
@@ -850,19 +885,17 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
   );
   if (!md5Files.length) return statusByIndex;
 
-  // Map normalized disk path -> file object
-  const diskPathKey = process.platform === 'win32' ? value => value.toLowerCase() : value => value;
-  const fileByDiskPath = new Map();
-  for (const f of files) {
-    const dp = diskPathKey(torrentFilePath(torrent, f));
-    fileByDiskPath.set(dp, f);
-  }
+  // Manifest entries are relative to the source torrent, even across mapped mounts.
+  const windowsNames = process.platform === 'win32' || isWindowsPath(torrent.save_path || '');
+  const normalizeFileName = name => path.posix.normalize(windowsNames ? name.replace(/\\/g, '/') : name);
+  const fileNameKey = name => windowsNames ? normalizeFileName(name).toLowerCase() : normalizeFileName(name);
+  const fileByName = new Map(files.map(f => [fileNameKey(f.name), f]));
 
   for (const mf of md5Files) {
     const mfDiskPath = torrentFilePath(torrent, mf);
     try {
       const raw = await fs.readFile(mfDiskPath, 'utf8');
-      const mfDir = path.dirname(mfDiskPath);
+      const mfDir = path.posix.dirname(normalizeFileName(mf.name));
       for (const rawLine of raw.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith(';')) continue;
@@ -870,8 +903,7 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
         if (!m) continue;
         const expectedMd5 = m[1].toLowerCase();
         const relTarget = m[2].trim().replace(/\\/g, '/');
-        const resolved = path.normalize(path.resolve(mfDir, ...relTarget.split('/')));
-        const targetFile = fileByDiskPath.get(diskPathKey(resolved));
+        const targetFile = fileByName.get(fileNameKey(path.posix.join(mfDir, relTarget)));
         if (!targetFile) continue;
 
         if (targetFile.progress < 1) {
@@ -882,7 +914,8 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
           continue;
         }
 
-        const legacyKey = `${diskPathKey(resolved)}|${targetFile.size}`;
+        const resolved = path.resolve(torrentFilePath(torrent, targetFile));
+        const legacyKey = `${process.platform === 'win32' ? resolved.toLowerCase() : resolved}|${targetFile.size}`;
         const st = await fs.stat(resolved).catch(() => null);
         const cacheKey = st ? `${legacyKey}|${Math.floor(st.mtimeMs)}` : legacyKey;
         if (!md5AuditCache[cacheKey] && md5AuditCache[legacyKey]) {
@@ -2307,8 +2340,13 @@ async function sendJson(req, res, code, obj) {
 const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.mjs', '.json', '.webmanifest', '.svg']);
 
 const server = http.createServer(async (req, res) => {
-  const forwardedIp = TRUST_PROXY ? req.headers['x-forwarded-for']?.split(',')[0].trim() : undefined;
-  if (!isAllowedClientIp(forwardedIp ?? req.socket.remoteAddress)) {
+  // Only honour X-Forwarded-For when the direct peer (the proxy) is itself allowed, and use the
+  // right-most entry: that is the address the proxy appended. Left-most entries are client-controlled.
+  const peerIp = req.socket.remoteAddress;
+  const forwardedIp = TRUST_PROXY && isAllowedClientIp(peerIp)
+    ? String(req.headers['x-forwarded-for'] || '').split(',').map(part => part.trim()).filter(Boolean).pop()
+    : undefined;
+  if (!isAllowedClientIp(forwardedIp ?? peerIp)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Forbidden: Client IP is outside the allowed networks.');
   }
@@ -2368,7 +2406,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/stream') {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
+      'Cache-Control': COCKPIT_TOKEN ? 'private, no-store, no-transform' : 'no-cache, no-transform',
       Connection: 'keep-alive'
     });
     let initSeq = 0;

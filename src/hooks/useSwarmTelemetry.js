@@ -36,6 +36,10 @@ export function useSwarmTelemetry() {
   const [snapshot, setSnapshot] = useState(null);
   const [bannerError, setBannerError] = useState('');
   const [needsAccessToken, setNeedsAccessToken] = useState(false);
+  const requireAccessToken = useCallback(() => {
+    setSnapshot(null);
+    setNeedsAccessToken(true);
+  }, []);
 
   useEffect(() => {
     if (needsAccessToken) return;
@@ -47,10 +51,7 @@ export function useSwarmTelemetry() {
       fetch('/api/snapshot')
         .then((r) => {
           if (r.status === 401) {
-            if (active) {
-              setSnapshot(null);
-              setNeedsAccessToken(true);
-            }
+            if (active) requireAccessToken();
             return null;
           }
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -99,7 +100,14 @@ export function useSwarmTelemetry() {
       if (es) es.close();
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [needsAccessToken]);
+  }, [needsAccessToken, requireAccessToken]);
+
+  const getPairingPath = useCallback(async () => {
+    const res = await fetch('/api/pairing');
+    if (res.status === 401) requireAccessToken();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()).mobilePath;
+  }, [requireAccessToken]);
 
   const postJson = useCallback(async (url, payload) => {
     const res = await fetch(url, {
@@ -108,8 +116,7 @@ export function useSwarmTelemetry() {
       body: JSON.stringify(payload)
     });
     if (res.status === 401) {
-      setSnapshot(null);
-      setNeedsAccessToken(true);
+      requireAccessToken();
       throw new Error('Access token required');
     }
     const data = await res.json();
@@ -121,7 +128,7 @@ export function useSwarmTelemetry() {
     setBannerError('');
     if (data.snapshot) setSnapshot((prev) => mergeIncomingSnapshot(prev, data.snapshot));
     return data;
-  }, []);
+  }, [requireAccessToken]);
 
   const sendAction = useCallback((payload) => postJson('/api/action', payload), [postJson]);
   const sendCommand = useCallback((command) => postJson('/api/command', { command }), [postJson]);
@@ -138,6 +145,7 @@ export function useSwarmTelemetry() {
     snapshot,
     bannerError,
     needsAccessToken,
+    getPairingPath,
     setBannerError,
     sendAction,
     sendCommand,

@@ -1,0 +1,11 @@
+node_modules
+dist
+.git
+cockpit-state.json
+.taste-skill
+.hallmark
+*.log
+.env
+.env.*
+cockpit-data
+qbit-config

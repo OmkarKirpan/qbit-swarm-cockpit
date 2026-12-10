@@ -32,6 +32,7 @@ export default function App() {
     snapshot,
     bannerError,
     needsAccessToken,
+    getPairingPath,
     setBannerError,
     sendAction,
     sendCommand,
@@ -515,6 +516,7 @@ export default function App() {
           open={phoneOpen}
           endpoints={snapshot?.companionEndpoints || []}
           tokenRequired={snapshot?.tokenRequired}
+          getPairingPath={getPairingPath}
           onOpenMobileView={() => navigateRoute(true)}
         />
 

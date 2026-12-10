@@ -4,33 +4,52 @@ import { Copy, Check, Smartphone, Wifi, Globe } from 'lucide-react';
 import { renderQrToCanvas } from '../lib/qr';
 import { EASE_OUT, SPRING_SNAPPY } from '../lib/format';
 
-export function PhoneDrawer({ open, endpoints = [], onOpenMobileView }) {
-  const port = window.location.port || '4777';
-  const list = endpoints.length
-    ? endpoints
-    : [{
-        id: 'local',
-        kind: 'lan',
-        label: `Local (${window.location.hostname})`,
-        url: `${window.location.protocol}//${window.location.hostname}:${port}/mobile`,
-        hint: 'Connect Wi-Fi or Ethernet LAN to expose a phone-reachable IPv4 address.'
-      }];
+export function PhoneDrawer({ open, endpoints = [], tokenRequired, getPairingPath, onOpenMobileView }) {
+  const localUrl = `${window.location.origin}/mobile`;
+  const local = {
+    id: 'local',
+    kind: 'lan',
+    label: `Current address (${window.location.hostname})`,
+    url: localUrl,
+    hint: 'Use this address if your phone can reach the same host.'
+  };
+  const loopback = /^(localhost$|127\.|\[::1\]$)/i.test(window.location.hostname);
+  const list = !endpoints.length || (!loopback && !endpoints.some(endpoint => endpoint.url === localUrl))
+    ? [local, ...endpoints]
+    : endpoints;
 
   const [selectedId, setSelectedId] = useState(list[0].id);
   const [copied, setCopied] = useState(false);
+  const [pairingPath, setPairingPath] = useState('');
+  const [pairingError, setPairingError] = useState('');
+  const [qrReady, setQrReady] = useState(false);
   const canvasRef = useRef(null);
 
   const activeEp = list.find(e => e.id === selectedId) || list[0];
+  const activeUrl = tokenRequired
+    ? pairingPath && new URL(pairingPath, activeEp.url).href
+    : activeEp.url;
 
   useEffect(() => {
-    if (open && canvasRef.current) {
-      renderQrToCanvas(canvasRef.current, activeEp.url, '#000000', '#ffffff');
-    }
-  }, [open, activeEp.url]);
+    if (!open || !tokenRequired) return;
+    let active = true;
+    getPairingPath()
+      .then(mobilePath => {
+        if (!active) return;
+        setPairingPath(mobilePath);
+        setPairingError('');
+      })
+      .catch(() => { if (active) setPairingError('Could not load the phone pairing link.'); });
+    return () => { active = false; };
+  }, [open, tokenRequired, getPairingPath]);
+
+  useEffect(() => {
+    if (open) setQrReady(renderQrToCanvas(canvasRef.current, activeUrl));
+  }, [open, activeUrl]);
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(activeEp.url);
+      await navigator.clipboard.writeText(activeUrl);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -51,8 +70,9 @@ export function PhoneDrawer({ open, endpoints = [], onOpenMobileView }) {
         >
           <canvas
             ref={canvasRef}
+            hidden={!qrReady}
             aria-label="QR code for selected phone companion URL"
-            className="shrink-0 rounded-xl"
+            className="max-w-full shrink-0 rounded-xl"
           />
 
           <div className="flex min-w-0 flex-col gap-2.5">
@@ -88,15 +108,21 @@ export function PhoneDrawer({ open, endpoints = [], onOpenMobileView }) {
               })}
             </div>
 
-            <p className="text-[14px] text-muted">{activeEp.hint}</p>
+            <p className="text-[14px] text-muted">
+              {pairingError || (activeUrl ? activeEp.hint : 'Loading phone pairing link…')}
+              {activeUrl && !qrReady ? ' Use the link to pair manually.' : ''}
+            </p>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <code className="rounded-lg bg-raised px-3 py-1.5 text-[13px] text-pill-cyan-ink">
-                {activeEp.url}
-              </code>
+              {activeUrl && (
+                <a href={activeUrl} className="break-all rounded-lg bg-raised px-3 py-1.5 text-[13px] text-pill-cyan-ink">
+                  {activeUrl}
+                </a>
+              )}
 
               <motion.button
                 type="button"
+                disabled={!activeUrl}
                 whileTap={{ scale: 0.97 }}
                 onClick={handleCopy}
                 className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full bg-raised px-3 text-[13px] font-medium text-ink hover:bg-active"
