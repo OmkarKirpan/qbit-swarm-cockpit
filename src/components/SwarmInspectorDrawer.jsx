@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import NumberFlow, { NumberFlowGroup, continuous } from '@number-flow/react';
 import {
@@ -12,9 +12,116 @@ import {
   ChevronDown,
   Ban,
   Plus,
-  RefreshCw
+  RefreshCw,
+  Download,
+  ExternalLink
 } from 'lucide-react';
 import { formatBytes, formatRate, EASE_OUT } from '../lib/format';
+
+const DEFAULT_TRACKER_SOURCES = [
+  {
+    id: 'curated_bundle',
+    label: 'Curated Multi-Feed (XIU2 + newTrackon + ngosang + TTL)',
+    shortLabel: 'Curated Best',
+    cadence: 'Live + Daily',
+    notes: 'Merges & deduplicates XIU2 best, newTrackon ≥95% stable, ngosang best, and torrenttrackerslist Tier-1.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection'
+  },
+  {
+    id: 'newtrackon_stable',
+    label: 'newTrackon Stable (≥95% uptime · 10d+ history)',
+    shortLabel: 'newTrackon',
+    cadence: 'Continuous',
+    notes: 'Continuously monitored live trackers with over 95% uptime and at least 10 days of history.',
+    homepage: 'https://newtrackon.com/list'
+  },
+  {
+    id: 'xiu2_best',
+    label: 'XIU2 TrackersListCollection · Best',
+    shortLabel: 'XIU2 Best',
+    cadence: 'Daily',
+    notes: 'Daily GitHub Actions merge of ngosang and newTrackon top-performing trackers.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection'
+  },
+  {
+    id: 'xiu2_all',
+    label: 'XIU2 TrackersListCollection · All',
+    shortLabel: 'XIU2 All',
+    cadence: 'Daily',
+    notes: 'Full daily merged collection combining ngosang and newTrackon.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection'
+  },
+  {
+    id: 'xiu2_nohttp',
+    label: 'XIU2 TrackersListCollection · HTTP-Free (UDP/TLS)',
+    shortLabel: 'XIU2 No-HTTP',
+    cadence: 'Daily',
+    notes: 'Excludes plain HTTP trackers; keeps UDP and HTTPS/WSS announces only.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection'
+  },
+  {
+    id: 'ngosang_best',
+    label: 'ngosang/trackerslist · Best (Top 20)',
+    shortLabel: 'ngosang Best',
+    cadence: 'Daily',
+    notes: 'Top 20 daily verified public BitTorrent trackers.',
+    homepage: 'https://github.com/ngosang/trackerslist'
+  },
+  {
+    id: 'ngosang_all',
+    label: 'ngosang/trackerslist · All (~93)',
+    shortLabel: 'ngosang All',
+    cadence: 'Daily',
+    notes: 'Full ~93 daily verified public trackers from ngosang/trackerslist.',
+    homepage: 'https://github.com/ngosang/trackerslist'
+  },
+  {
+    id: 'ttl_best',
+    label: 'torrenttrackerslist.com · Tier-1 Best (~81)',
+    shortLabel: 'TTL Tier-1',
+    cadence: 'Every 24h',
+    notes: 'Re-tested every 24 hours; Tier-1 fastest & most reliable online trackers.',
+    homepage: 'https://www.torrenttrackerslist.com/torrent-tracker-list'
+  },
+  {
+    id: 'ttl_all',
+    label: 'torrenttrackerslist.com · All Online (~208)',
+    shortLabel: 'TTL All',
+    cadence: 'Every 24h',
+    notes: 'Full ~208 online public trackers re-tested every 24 hours.',
+    homepage: 'https://www.torrenttrackerslist.com/torrent-tracker-list'
+  },
+  {
+    id: 'mrgusux_udp',
+    label: 'mrgusux/automatic-trackers · UDP (95+ sources)',
+    shortLabel: 'mrgusux UDP',
+    cadence: 'Every 6h',
+    notes: 'Updated every 6 hours from 95+ sources; sanitized, blacklist-filtered UDP trackers.',
+    homepage: 'https://github.com/mrgusux/automatic-trackers'
+  },
+  {
+    id: 'mrgusux_all',
+    label: 'mrgusux/automatic-trackers · Full Sanitized (top 300)',
+    shortLabel: 'mrgusux Full',
+    cadence: 'Every 6h',
+    notes: 'Updated every 6 hours from 95+ sources, sanitized & blacklist-filtered (capped at 300).',
+    homepage: 'https://github.com/mrgusux/automatic-trackers'
+  },
+  {
+    id: 'all_active',
+    label: 'All 5 Active Providers · Deep Merged Sweep',
+    shortLabel: 'All 5 Feeds',
+    cadence: 'Continuous – 24h',
+    notes: 'Pulls & deduplicates across newTrackon, XIU2, ngosang, torrenttrackerslist, and mrgusux UDP.',
+    homepage: 'https://newtrackon.com/list'
+  }
+];
+
+const PROTOCOL_FILTERS = [
+  { id: 'all', label: 'All' },
+  { id: 'udp', label: 'UDP' },
+  { id: 'nohttp', label: 'No-HTTP' }
+];
 
 export function SwarmInspectorDrawer({
   snapshot,
@@ -29,6 +136,40 @@ export function SwarmInspectorDrawer({
   const [trackerUrl, setTrackerUrl] = useState('');
   const [peerAddr, setPeerAddr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [pullingList, setPullingList] = useState(false);
+  const [selectedSource, setSelectedSource] = useState(
+    () => snapshot?.trackerSync?.selectedSource || 'curated_bundle'
+  );
+  const [protocolFilter, setProtocolFilter] = useState('all');
+
+  const trackerSources =
+    snapshot?.trackerSync?.sources?.length > 0
+      ? snapshot.trackerSync.sources
+      : DEFAULT_TRACKER_SOURCES;
+  const lastSync = snapshot?.trackerSync?.lastSync || null;
+  const activeFeed =
+    trackerSources.find((s) => s.id === selectedSource) || trackerSources[0];
+
+  useEffect(() => {
+    const srvSource = snapshot?.trackerSync?.selectedSource;
+    if (srvSource && !pullingList) {
+      setSelectedSource(srvSource);
+    }
+  }, [snapshot?.trackerSync?.selectedSource]);
+
+  const handlePullPublicList = async () => {
+    if (pullingList) return;
+    setPullingList(true);
+    try {
+      await onAction({
+        type: 'pullPublicTrackers',
+        sourceId: selectedSource,
+        protocol: protocolFilter
+      });
+    } finally {
+      setPullingList(false);
+    }
+  };
 
   const connStatus = snapshot?.transfer?.status || 'unknown';
   const listenPort = snapshot?.prefs?.listenPort || 0;
@@ -144,6 +285,28 @@ export function SwarmInspectorDrawer({
           <motion.button
             type="button"
             whileTap={{ scale: 0.97 }}
+            disabled={pullingList}
+            title="Open public BitTorrent tracker lists (ngosang, newTrackon, XIU2, mrgusux, torrenttrackerslist) or pull fresh trackers"
+            onClick={() => {
+              if (!open) {
+                onToggleOpen();
+              } else {
+                handlePullPublicList();
+              }
+            }}
+            className="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full bg-pill-cyan px-3 text-[12px] font-medium text-pill-cyan-ink hover:brightness-110 disabled:opacity-50"
+          >
+            {pullingList ? (
+              <RefreshCw size={12} strokeWidth={1.75} className="animate-spin" />
+            ) : (
+              <Download size={12} strokeWidth={1.75} />
+            )}
+            <span>{pullingList ? 'Pulling…' : open ? 'Pull Fresh' : 'Public Lists'}</span>
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.97 }}
             aria-expanded={open}
             onClick={onToggleOpen}
             className={`num inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium ${
@@ -198,11 +361,11 @@ export function SwarmInspectorDrawer({
             className="overflow-hidden"
           >
             <div className="mt-3.5 grid grid-cols-1 gap-3.5 border-t border-rule pt-3.5 lg:grid-cols-2">
-              {/* Left Column: Live Trackers */}
+              {/* Left Column: Public Tracker Lists + Live Trackers */}
               <div className="flex flex-col gap-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-[14px] font-medium">
-                    Announce trackers &amp; discovery ({workingTrackers}/{trackers.length} working)
+                    Announce trackers &amp; public lists ({workingTrackers}/{trackers.length} working)
                   </h3>
                   <motion.button
                     type="button"
@@ -213,6 +376,101 @@ export function SwarmInspectorDrawer({
                     <RefreshCw size={11} strokeWidth={1.75} />
                     <span>Force SHA-1 recheck</span>
                   </motion.button>
+                </div>
+
+                {/* Active Public Tracker Lists Sync Box */}
+                <div className="flex flex-col gap-2 rounded-xl bg-ground p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-medium text-ink">Active public tracker feeds</span>
+                      {activeFeed?.cadence && (
+                        <span className="inline-flex h-[20px] items-center rounded-full bg-pill-cyan px-2 text-[12px] font-medium text-pill-cyan-ink">
+                          {activeFeed.cadence}
+                        </span>
+                      )}
+                    </div>
+
+                    {activeFeed?.homepage && (
+                      <a
+                        href={activeFeed.homepage}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[12px] text-muted hover:text-ink"
+                      >
+                        <span>Feed source</span>
+                        <ExternalLink size={11} strokeWidth={1.75} />
+                      </a>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Select active public BitTorrent tracker list"
+                      value={selectedSource}
+                      disabled={pullingList}
+                      onChange={(e) => setSelectedSource(e.target.value)}
+                      className="h-[32px] min-w-[210px] flex-1 rounded-full border border-control bg-surface px-3 text-[13px] text-ink"
+                    >
+                      {trackerSources.map((src) => (
+                        <option key={src.id} value={src.id}>
+                          {src.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <div
+                      role="group"
+                      aria-label="Tracker announce protocol filter"
+                      className="inline-flex rounded-full bg-raised p-0.5"
+                    >
+                      {PROTOCOL_FILTERS.map((pf) => {
+                        const isSel = protocolFilter === pf.id;
+                        return (
+                          <button
+                            key={pf.id}
+                            type="button"
+                            onClick={() => setProtocolFilter(pf.id)}
+                            className={`inline-flex h-[28px] cursor-pointer items-center rounded-full px-2.5 text-[12px] font-medium transition-colors ${
+                              isSel ? 'bg-ink text-ground' : 'text-muted hover:text-ink'
+                            }`}
+                          >
+                            {pf.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      disabled={pullingList}
+                      onClick={handlePullPublicList}
+                      className="inline-flex h-[32px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-pill-lime px-3.5 text-[12px] font-medium text-pill-lime-ink hover:brightness-110 disabled:opacity-50"
+                    >
+                      {pullingList ? (
+                        <RefreshCw size={12} strokeWidth={1.75} className="animate-spin" />
+                      ) : (
+                        <Download size={12} strokeWidth={1.75} />
+                      )}
+                      <span>{pullingList ? 'Pulling…' : 'Pull Fresh'}</span>
+                    </motion.button>
+                  </div>
+
+                  <p className="text-[12px] text-faint">
+                    {activeFeed?.notes}
+                  </p>
+
+                  {lastSync && (
+                    <div className="num flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-1.5 text-[12px] text-muted">
+                      <span>
+                        Last pull <span className="text-ink">{lastSync.time}</span> · {lastSync.sourceLabel}
+                        {lastSync.protocol && lastSync.protocol !== 'all' ? ` (${lastSync.protocol.toUpperCase()})` : ''}
+                      </span>
+                      <span className="text-lime">
+                        +{lastSync.added} new ({lastSync.totalCandidates} unique · {lastSync.feedsSucceeded}/{lastSync.feedsTotal} feeds)
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <form onSubmit={handleAddTracker} className="flex gap-2" autoComplete="off">

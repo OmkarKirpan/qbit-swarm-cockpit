@@ -50,6 +50,135 @@ const FALLBACK_TRACKERS = [
   'udp://explodie.org:6969/announce'
 ];
 
+const PUBLIC_TRACKER_FEEDS = {
+  curated_bundle: {
+    id: 'curated_bundle',
+    label: 'Curated Multi-Feed (XIU2 + newTrackon + ngosang + TTL)',
+    shortLabel: 'Curated Best',
+    cadence: 'Live + Daily',
+    notes: 'Merges & deduplicates XIU2 best, newTrackon ≥95% stable, ngosang best, and torrenttrackerslist Tier-1.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection',
+    feeds: ['xiu2_best', 'newtrackon_stable', 'ngosang_best', 'ttl_best']
+  },
+  newtrackon_stable: {
+    id: 'newtrackon_stable',
+    label: 'newTrackon Stable (≥95% uptime · 10d+ history)',
+    shortLabel: 'newTrackon',
+    cadence: 'Continuous',
+    notes: 'Continuously monitored live trackers with over 95% uptime and at least 10 days of history.',
+    homepage: 'https://newtrackon.com/list',
+    urls: ['https://newtrackon.com/api/stable']
+  },
+  xiu2_best: {
+    id: 'xiu2_best',
+    label: 'XIU2 TrackersListCollection · Best',
+    shortLabel: 'XIU2 Best',
+    cadence: 'Daily',
+    notes: 'Daily GitHub Actions merge of ngosang and newTrackon top-performing trackers.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection',
+    urls: ['https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/best.txt']
+  },
+  xiu2_all: {
+    id: 'xiu2_all',
+    label: 'XIU2 TrackersListCollection · All',
+    shortLabel: 'XIU2 All',
+    cadence: 'Daily',
+    notes: 'Full daily merged collection combining ngosang and newTrackon.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection',
+    urls: ['https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/all.txt']
+  },
+  xiu2_nohttp: {
+    id: 'xiu2_nohttp',
+    label: 'XIU2 TrackersListCollection · HTTP-Free (UDP/TLS)',
+    shortLabel: 'XIU2 No-HTTP',
+    cadence: 'Daily',
+    notes: 'Excludes plain HTTP trackers; keeps UDP and HTTPS/WSS announces only.',
+    homepage: 'https://github.com/XIU2/TrackersListCollection',
+    urls: ['https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/nohttp.txt']
+  },
+  ngosang_best: {
+    id: 'ngosang_best',
+    label: 'ngosang/trackerslist · Best (Top 20)',
+    shortLabel: 'ngosang Best',
+    cadence: 'Daily',
+    notes: 'Top 20 daily verified public BitTorrent trackers.',
+    homepage: 'https://github.com/ngosang/trackerslist',
+    urls: [
+      'https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt',
+      'https://cf.trackerslist.com/best.txt'
+    ]
+  },
+  ngosang_all: {
+    id: 'ngosang_all',
+    label: 'ngosang/trackerslist · All (~93)',
+    shortLabel: 'ngosang All',
+    cadence: 'Daily',
+    notes: 'Full ~93 daily verified public trackers from ngosang/trackerslist.',
+    homepage: 'https://github.com/ngosang/trackerslist',
+    urls: [
+      'https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt',
+      'https://cf.trackerslist.com/all.txt'
+    ]
+  },
+  ttl_best: {
+    id: 'ttl_best',
+    label: 'torrenttrackerslist.com · Tier-1 Best (~81)',
+    shortLabel: 'TTL Tier-1',
+    cadence: 'Every 24h',
+    notes: 'Re-tested every 24 hours; Tier-1 fastest & most reliable online trackers.',
+    homepage: 'https://www.torrenttrackerslist.com/torrent-tracker-list',
+    urls: ['https://www.torrenttrackerslist.com/torrent-tracker-list/best.txt']
+  },
+  ttl_all: {
+    id: 'ttl_all',
+    label: 'torrenttrackerslist.com · All Online (~208)',
+    shortLabel: 'TTL All',
+    cadence: 'Every 24h',
+    notes: 'Full ~208 online public trackers re-tested every 24 hours.',
+    homepage: 'https://www.torrenttrackerslist.com/torrent-tracker-list',
+    urls: ['https://www.torrenttrackerslist.com/torrent-tracker-list/all.txt']
+  },
+  mrgusux_udp: {
+    id: 'mrgusux_udp',
+    label: 'mrgusux/automatic-trackers · UDP (95+ sources)',
+    shortLabel: 'mrgusux UDP',
+    cadence: 'Every 6h',
+    notes: 'Updated every 6 hours from 95+ sources; sanitized, blacklist-filtered UDP trackers.',
+    homepage: 'https://github.com/mrgusux/automatic-trackers',
+    urls: ['https://raw.githubusercontent.com/mrgusux/automatic-trackers/main/udp.txt'],
+    maxTrackers: 250
+  },
+  mrgusux_all: {
+    id: 'mrgusux_all',
+    label: 'mrgusux/automatic-trackers · Full Sanitized (top 300)',
+    shortLabel: 'mrgusux Full',
+    cadence: 'Every 6h',
+    notes: 'Updated every 6 hours from 95+ sources, sanitized & blacklist-filtered (capped at 300 to avoid socket churn).',
+    homepage: 'https://github.com/mrgusux/automatic-trackers',
+    urls: ['https://raw.githubusercontent.com/mrgusux/automatic-trackers/main/trackers.txt'],
+    maxTrackers: 300
+  },
+  all_active: {
+    id: 'all_active',
+    label: 'All 5 Active Providers · Deep Merged Sweep',
+    shortLabel: 'All 5 Feeds',
+    cadence: 'Continuous – 24h',
+    notes: 'Pulls & deduplicates across newTrackon, XIU2, ngosang, torrenttrackerslist, and mrgusux UDP.',
+    homepage: 'https://newtrackon.com/list',
+    feeds: ['newtrackon_stable', 'xiu2_all', 'ngosang_all', 'ttl_all', 'mrgusux_udp'],
+    maxTrackers: 350
+  }
+};
+
+const PUBLIC_TRACKER_CATALOG = Object.values(PUBLIC_TRACKER_FEEDS).map((f) => ({
+  id: f.id,
+  label: f.label,
+  shortLabel: f.shortLabel,
+  cadence: f.cadence,
+  notes: f.notes,
+  homepage: f.homepage
+}));
+
 // Geographic Compass Quadrants (radians)
 // NE (-82 deg to +8 deg): Asia / India
 // NW (-172 deg to -92 deg): Europe
@@ -70,6 +199,8 @@ let lastMeterTickMs = Date.now();
 let automationRules = [];
 let cryptoAuditCache = {}; // cacheKey -> { sha256, sigStatus, signer }
 let md5AuditCache = {}; // cacheKey -> { expectedMd5, actualMd5, match, verifiedAt }
+let selectedTrackerSource = 'curated_bundle';
+let lastTrackerSync = null;
 
 let stallCounter = 0;
 let lowSpeedStreak = 0;
@@ -163,6 +294,12 @@ async function loadPersistentState() {
     if (typeof parsed.sessionBucketTicks === 'number' && parsed.sessionBucketTicks >= 15) {
       sessionBucketTicks = parsed.sessionBucketTicks;
     }
+    if (typeof parsed.selectedTrackerSource === 'string' && PUBLIC_TRACKER_FEEDS[parsed.selectedTrackerSource]) {
+      selectedTrackerSource = parsed.selectedTrackerSource;
+    }
+    if (parsed.lastTrackerSync && typeof parsed.lastTrackerSync === 'object') {
+      lastTrackerSync = parsed.lastTrackerSync;
+    }
   } catch {
     // fresh start
   }
@@ -180,7 +317,9 @@ async function savePersistentState() {
       md5AuditCache,
       history15m,
       historySession,
-      sessionBucketTicks
+      sessionBucketTicks,
+      selectedTrackerSource,
+      lastTrackerSync
     };
     await fs.writeFile(STATE_FILE, JSON.stringify(payload, null, 2), 'utf8');
   } catch {
@@ -871,42 +1010,129 @@ async function inspectTorrentSecurity(torrent, files) {
   return findings;
 }
 
-// Rank #1: Live Tracker Booster
-async function injectBestTrackers(hash) {
-  if (!hash) throw new Error('No active torrent selected');
-  let rawText = '';
-  const urls = [
-    'https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt',
-    'https://cf.trackerslist.com/best.txt'
-  ];
-  for (const u of urls) {
+// Rank #1: Multi-Source Active Public Tracker List Puller
+function parseTrackerUrls(rawText, protocol = 'all') {
+  const out = [];
+  for (const rawLine of String(rawText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (!/^(udp|http|https|ws|wss):\/\/[^\s"'<>]+$/i.test(line)) continue;
+    if (protocol === 'udp' && !/^udp:\/\//i.test(line)) continue;
+    if (protocol === 'nohttp' && /^ws:\/\/|^http:\/\//i.test(line)) continue;
+    out.push(line);
+  }
+  return out;
+}
+
+async function fetchAtomicTrackerFeed(feedId, protocol = 'all') {
+  const def = PUBLIC_TRACKER_FEEDS[feedId];
+  if (!def || !Array.isArray(def.urls)) return { ok: false, feedId, urls: [] };
+
+  for (const u of def.urls) {
     try {
-      const r = await fetch(u, { signal: AbortSignal.timeout(4000) });
+      const r = await fetch(u, {
+        headers: { 'User-Agent': 'SwarmCockpit/3.0 (+https://github.com/OmkarKirpan/qbit-swarm-cockpit)' },
+        signal: AbortSignal.timeout(5500)
+      });
       if (r.ok) {
-        rawText = await r.text();
-        if (rawText.includes('://')) break;
+        const text = await r.text();
+        const parsed = parseTrackerUrls(text, protocol);
+        if (parsed.length > 0) {
+          return { ok: true, feedId, count: parsed.length, urls: parsed };
+        }
       }
     } catch {
-      // try mirror
+      // try fallback mirror if configured
+    }
+  }
+  return { ok: false, feedId, count: 0, urls: [] };
+}
+
+async function pullPublicTrackers(hash, sourceId = selectedTrackerSource, options = {}) {
+  if (!hash) throw new Error('No active torrent selected');
+  const def = PUBLIC_TRACKER_FEEDS[sourceId] || PUBLIC_TRACKER_FEEDS.curated_bundle;
+  const protocol = ['all', 'udp', 'nohttp'].includes(options.protocol) ? options.protocol : 'all';
+
+  selectedTrackerSource = def.id;
+  const atomicIds = Array.isArray(def.feeds) ? def.feeds : [def.id];
+  const results = await Promise.all(atomicIds.map((id) => fetchAtomicTrackerFeed(id, protocol)));
+
+  const deduped = [];
+  const seen = new Set();
+  let feedsSucceeded = 0;
+
+  for (const res of results) {
+    if (res.ok) feedsSucceeded += 1;
+    for (const trUrl of res.urls) {
+      if (!seen.has(trUrl)) {
+        seen.add(trUrl);
+        deduped.push(trUrl);
+      }
     }
   }
 
-  const candidates = rawText
-    ? rawText.split(/\r?\n/).map(s => s.trim()).filter(s => /^(udp|http|https):\/\//i.test(s))
-    : FALLBACK_TRACKERS;
-
-  const existing = await qbitGet(`/api/v2/torrents/trackers?hash=${hash}`).catch(() => []);
-  const existingSet = new Set((Array.isArray(existing) ? existing : []).map(t => (t.url || '').trim()));
-  const fresh = candidates.filter(u => !existingSet.has(u));
-
-  if (fresh.length > 0) {
-    await qbitPost('/api/v2/torrents/addTrackers', {
-      hash,
-      urls: fresh.join('\n')
-    });
+  let usedFallback = false;
+  let candidates = deduped;
+  if (candidates.length === 0) {
+    usedFallback = true;
+    candidates = parseTrackerUrls(FALLBACK_TRACKERS.join('\n'), protocol);
+  } else if (def.maxTrackers && candidates.length > def.maxTrackers) {
+    candidates = candidates.slice(0, def.maxTrackers);
   }
-  await qbitPost('/api/v2/torrents/reannounce', { hashes: hash });
-  return { added: fresh.length, totalCandidates: candidates.length };
+
+  const targetHashes = [hash];
+  if (options.allTorrents && Array.isArray(latestSnapshot?.torrents)) {
+    for (const t of latestSnapshot.torrents) {
+      if (t.hash && t.hash !== hash) targetHashes.push(t.hash);
+    }
+  }
+
+  let totalAddedPrimary = 0;
+  let existingCountPrimary = 0;
+
+  for (let i = 0; i < targetHashes.length; i++) {
+    const h = targetHashes[i];
+    const existing = await qbitGet(`/api/v2/torrents/trackers?hash=${h}`).catch(() => []);
+    const existingSet = new Set((Array.isArray(existing) ? existing : []).map((t) => (t.url || '').trim()));
+    const fresh = candidates.filter((u) => !existingSet.has(u));
+
+    if (i === 0) {
+      totalAddedPrimary = fresh.length;
+      existingCountPrimary = candidates.length - fresh.length;
+    }
+
+    if (fresh.length > 0) {
+      await qbitPost('/api/v2/torrents/addTrackers', {
+        hash: h,
+        urls: fresh.join('\n')
+      });
+    }
+  }
+
+  await qbitPost('/api/v2/torrents/reannounce', { hashes: targetHashes.join('|') }).catch(() => {});
+  cachedTrackers.ts = 0;
+
+  lastTrackerSync = {
+    time: nowIST(),
+    sourceId: def.id,
+    sourceLabel: def.shortLabel || def.label,
+    cadence: def.cadence,
+    protocol,
+    added: totalAddedPrimary,
+    alreadyPresent: existingCountPrimary,
+    totalCandidates: candidates.length,
+    feedsSucceeded,
+    feedsTotal: atomicIds.length,
+    torrentsUpdated: targetHashes.length,
+    usedFallback
+  };
+  await savePersistentState();
+
+  return lastTrackerSync;
+}
+
+async function injectBestTrackers(hash) {
+  return pullPublicTrackers(hash, selectedTrackerSource || 'curated_bundle', { protocol: 'all' });
 }
 
 // Rank #1b: Dead-Peer Slot Recycler
@@ -1279,6 +1505,11 @@ async function runCollectSnapshot(shouldRecordHistory) {
       },
       md5Summary: md5Totals,
       trackers,
+      trackerSync: {
+        selectedSource: selectedTrackerSource,
+        lastSync: lastTrackerSync,
+        sources: PUBLIC_TRACKER_CATALOG
+      },
       interfaces: cachedInterfaces.list,
       netMerge,
       peers: peers.slice(0, 450),
@@ -1375,6 +1606,11 @@ async function runCollectSnapshot(shouldRecordHistory) {
       },
       md5Summary: { verified: 0, total: 0, verifying: null, mismatch: 0 },
       trackers: [],
+      trackerSync: {
+        selectedSource: selectedTrackerSource,
+        lastSync: lastTrackerSync,
+        sources: PUBLIC_TRACKER_CATALOG
+      },
       interfaces: cachedInterfaces.list,
       peers: [],
       peerTotals: { connected: 0, activeDl: 0, stalled60s: 0, ethPeers: 0, hotPeers: 0, geoResolved: 0 },
@@ -1673,11 +1909,31 @@ async function executeNaturalCommand(rawText) {
     return pushLog('command', 'Reset session data meter', 'Cleared cumulative Ethernet and Hotspot byte counters to 0.00 GiB.');
   }
 
-  // 3. Tracker injection & Dead-peer slot recycling (Rank #1)
-  if (/\b(tracker|trackers)\b/.test(lower)) {
-    if (!active) return pushLog('error', 'Tracker booster', 'No active torrent.');
-    const res = await injectBestTrackers(active.hash);
-    return pushLog('command', `Injected ${res.added} live trackers`, `Verified against ${res.totalCandidates} top public UDP/HTTP trackers and forced fresh announce.`);
+  // 3. Tracker injection & multi-source public list sync (Rank #1)
+  if (/\b(tracker|trackers|newtrackon|ngosang|xiu2|mrgusux|torrenttrackerslist)\b/.test(lower)) {
+    if (!active) return pushLog('error', 'Tracker sync', 'No active torrent.');
+    let src = selectedTrackerSource || 'curated_bundle';
+    if (/\bnewtrackon\b/.test(lower)) src = 'newtrackon_stable';
+    else if (/\bxiu2\b/.test(lower)) {
+      src = /\bno-?http\b/.test(lower) ? 'xiu2_nohttp' : /\ball\b/.test(lower) ? 'xiu2_all' : 'xiu2_best';
+    } else if (/\bmrgusux|automatic-?trackers\b/.test(lower)) {
+      src = /\ball|full\b/.test(lower) ? 'mrgusux_all' : 'mrgusux_udp';
+    } else if (/\btorrenttrackerslist|ttl\b/.test(lower)) {
+      src = /\ball\b/.test(lower) ? 'ttl_all' : 'ttl_best';
+    } else if (/\bngosang\b/.test(lower)) {
+      src = /\ball\b/.test(lower) ? 'ngosang_all' : 'ngosang_best';
+    } else if (/\b(all\s+(lists?|feeds?|sources?|providers?)|deep\s+sweep)\b/.test(lower)) {
+      src = 'all_active';
+    } else if (/\bcurated\b/.test(lower)) {
+      src = 'curated_bundle';
+    }
+    const proto = /\bno-?http\b/.test(lower) ? 'nohttp' : /\budp\s+only\b/.test(lower) ? 'udp' : 'all';
+    const res = await pullPublicTrackers(active.hash, src, { protocol: proto });
+    return pushLog(
+      'command',
+      `Pulled ${res.sourceLabel}: +${res.added} new trackers`,
+      `Fetched ${res.totalCandidates} unique (${res.feedsSucceeded}/${res.feedsTotal} feeds, ${res.alreadyPresent} already on torrent) and forced reannounce.`
+    );
   }
 
   if (/\b(recycle|prune|flush|dead|stalled)\b/.test(lower) && /\b(peer|peers|slot|slots)\b/.test(lower)) {
@@ -2042,10 +2298,20 @@ const server = http.createServer(async (req, res) => {
         hotspotCapTriggered = false;
         await savePersistentState();
         pushLog('command', 'Reset data meter', 'Session Hotspot and Ethernet GiB counters reset to zero.');
-      } else if (type === 'injectTrackers') {
+      } else if (type === 'injectTrackers' || type === 'pullPublicTrackers') {
         const hash = body.hash || selectedHash;
-        const r = await injectBestTrackers(hash);
-        pushLog('command', `Injected ${r.added} healthy trackers`, `Checked ${r.totalCandidates} live trackers and reannounced.`);
+        const src = body.sourceId || selectedTrackerSource || 'curated_bundle';
+        const r = await pullPublicTrackers(hash, src, {
+          protocol: body.protocol || 'all',
+          allTorrents: Boolean(body.allTorrents)
+        });
+        pushLog(
+          'command',
+          `Pulled ${r.sourceLabel}: +${r.added} new trackers`,
+          `Fetched ${r.totalCandidates} unique trackers (${r.feedsSucceeded}/${r.feedsTotal} active feeds${
+            r.protocol !== 'all' ? `, ${r.protocol.toUpperCase()} filter` : ''
+          }) and forced reannounce.`
+        );
       } else if (type === 'recyclePeers') {
         const hash = body.hash || selectedHash;
         await recycleStalledPeers(hash, latestSnapshot?.prefs?.maxConnecPerTorrent);

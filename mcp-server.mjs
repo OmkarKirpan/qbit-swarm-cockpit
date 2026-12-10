@@ -12,11 +12,26 @@ const TOOLS = [
   },
   {
     name: 'boost_trackers_and_recycle_peers',
-    description: 'Inject live verified public trackers into the active torrent, flush 0-byte stalled peer slots, and force tracker reannounce.',
+    description: 'Pull fresh public BitTorrent trackers from active maintained lists (Curated Bundle, newTrackon ≥95% stable, XIU2, ngosang, torrenttrackerslist.com, or mrgusux 6h automatic), inject into the active torrent, optionally flush 0-byte stalled peer slots, and force tracker reannounce.',
     inputSchema: {
       type: 'object',
       properties: {
-        recycleStalled: { type: 'boolean', description: 'Also recycle stalled 0-byte peer slots (default true)' }
+        sourceId: {
+          type: 'string',
+          description: 'Public tracker list ID: curated_bundle (default), newtrackon_stable, xiu2_best, xiu2_all, xiu2_nohttp, ngosang_best, ngosang_all, ttl_best, ttl_all, mrgusux_udp, mrgusux_all, or all_active'
+        },
+        protocol: {
+          type: 'string',
+          description: 'Optional protocol filter: all (default), udp, or nohttp'
+        },
+        allTorrents: {
+          type: 'boolean',
+          description: 'Apply pulled trackers to all loaded torrents instead of only the selected torrent (default false)'
+        },
+        recycleStalled: {
+          type: 'boolean',
+          description: 'Also recycle stalled 0-byte peer slots (default true)'
+        }
       }
     }
   },
@@ -99,7 +114,9 @@ async function callTool(name, args = {}) {
       trackersSummary: {
         total: trackers.length,
         working: trackers.filter((t) => t.status === 2).length,
-        reportedSeeds: trackers.reduce((sum, t) => sum + (t.seeds || 0), 0)
+        reportedSeeds: trackers.reduce((sum, t) => sum + (t.seeds || 0), 0),
+        selectedSource: s.trackerSync?.selectedSource || 'curated_bundle',
+        lastSync: s.trackerSync?.lastSync || null
       },
       peerTotals: s.peerTotals,
       topCountries: s.topCountries,
@@ -109,12 +126,22 @@ async function callTool(name, args = {}) {
     };
   }
   if (name === 'boost_trackers_and_recycle_peers') {
-    await cockpitPost('/api/action', { type: 'injectTrackers' });
+    await cockpitPost('/api/action', {
+      type: 'pullPublicTrackers',
+      sourceId: args.sourceId,
+      protocol: args.protocol || 'all',
+      allTorrents: Boolean(args.allTorrents)
+    });
     if (args.recycleStalled !== false) {
       await cockpitPost('/api/action', { type: 'recyclePeers' });
     }
     const s = await cockpitGet('/api/snapshot');
-    return { ok: true, latestLog: s.copilotLog?.slice(0, 2), peerTotals: s.peerTotals };
+    return {
+      ok: true,
+      trackerSync: s.trackerSync?.lastSync || null,
+      latestLog: s.copilotLog?.slice(0, 2),
+      peerTotals: s.peerTotals
+    };
   }
   if (name === 'set_hotspot_data_cap') {
     if (args.resetMeter) await cockpitPost('/api/action', { type: 'resetMeter' });

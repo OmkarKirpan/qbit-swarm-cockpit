@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import NumberFlow, { NumberFlowGroup, continuous } from '@number-flow/react';
-import { Wifi, WifiOff, RefreshCw, Play, Pause, Zap, Power, Monitor, Send, Box, Layers, Sun } from 'lucide-react';
+import { Wifi, WifiOff, RefreshCw, Play, Pause, Zap, Power, Monitor, Send, Box, Layers, Sun, Download } from 'lucide-react';
 import { PALETTE, formatBytes, formatRate, formatEtaWithIST, EASE_OUT, SPRING_SNAPPY } from '../lib/format';
 import { FlowClock, FlowRate } from './FlowClock';
 import { HorizonProgressLine } from './HorizonProgressLine';
@@ -23,6 +23,10 @@ export function MobileCompanion({
 }) {
   const [cmdText, setCmdText] = useState('');
   const [sending, setSending] = useState(false);
+  const [pullingTrackers, setPullingTrackers] = useState(false);
+  const [trackerSource, setTrackerSource] = useState(
+    () => snapshot?.trackerSync?.selectedSource || 'curated_bundle'
+  );
   const [viewMode, setViewMode] = useState('3d'); // '3d' | '2d'
   const [progressMode, setProgressMode] = useState('plasma');
   const [wakeLockOn, setWakeLockOn] = useState(false);
@@ -236,6 +240,16 @@ export function MobileCompanion({
       setCmdText('');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handlePullTrackers = async () => {
+    if (pullingTrackers) return;
+    setPullingTrackers(true);
+    try {
+      await onAction({ type: 'pullPublicTrackers', sourceId: trackerSource, protocol: 'all' });
+    } finally {
+      setPullingTrackers(false);
     }
   };
 
@@ -650,7 +664,47 @@ export function MobileCompanion({
         </section>
 
         <section aria-label="Command bar and live log" className="flex flex-col gap-2.5 rounded-[20px] bg-surface p-4">
-          <h2 className="text-[16px] font-medium">Command &amp; live feed</h2>
+          <h2 className="text-[16px] font-medium">Command &amp; public trackers</h2>
+
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="Public BitTorrent tracker feed"
+              value={trackerSource}
+              disabled={pullingTrackers}
+              onChange={(e) => setTrackerSource(e.target.value)}
+              className="h-[38px] min-w-0 flex-1 rounded-full border border-control bg-ground px-3.5 text-[13px] text-ink"
+            >
+              {(snapshot?.trackerSync?.sources || [
+                { id: 'curated_bundle', label: 'Curated Multi-Feed (Best)' },
+                { id: 'newtrackon_stable', label: 'newTrackon Stable (≥95%)' },
+                { id: 'xiu2_best', label: 'XIU2 Collection · Best' },
+                { id: 'ngosang_all', label: 'ngosang · All (~93)' },
+                { id: 'ttl_best', label: 'torrenttrackerslist · Tier-1' },
+                { id: 'mrgusux_udp', label: 'mrgusux 6h · UDP' },
+                { id: 'all_active', label: 'All 5 Active Providers' }
+              ]).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.shortLabel ? `${s.shortLabel} · ${s.cadence}` : s.label}
+                </option>
+              ))}
+            </select>
+
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.97 }}
+              disabled={pullingTrackers}
+              onClick={handlePullTrackers}
+              className="inline-flex h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-pill-cyan px-3.5 text-[13px] font-medium text-pill-cyan-ink disabled:opacity-50"
+            >
+              {pullingTrackers ? (
+                <RefreshCw size={13} strokeWidth={1.75} className="animate-spin" />
+              ) : (
+                <Download size={13} strokeWidth={1.75} />
+              )}
+              <span>{pullingTrackers ? 'Pulling…' : 'Pull List'}</span>
+            </motion.button>
+          </div>
+
           <form onSubmit={handleSubmit} className="flex gap-2" autoComplete="off">
             <input
               type="text"
