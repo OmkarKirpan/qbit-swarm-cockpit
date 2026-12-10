@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
 
   cockpit:
-    image: ghcr.io/OWNER/qbit-swarm-cockpit:latest
+    image: ghcr.io/omkarkirpan/qbit-swarm-cockpit:latest
     build: .
     environment:
       QBIT_URL: http://qbittorrent:8080

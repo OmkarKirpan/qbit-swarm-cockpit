@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Container version="2">
   <Name>qbit-swarm-cockpit</Name>
-  <Repository>ghcr.io/OWNER/qbit-swarm-cockpit:latest</Repository>
-  <Registry>https://github.com/OWNER/qbit-swarm-cockpit/pkgs/container/qbit-swarm-cockpit</Registry>
+  <Repository>ghcr.io/omkarkirpan/qbit-swarm-cockpit:latest</Repository>
+  <Registry>https://github.com/OmkarKirpan/qbit-swarm-cockpit/pkgs/container/qbit-swarm-cockpit</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
-  <Support>https://github.com/OWNER/qbit-swarm-cockpit/issues</Support>
-  <Project>https://github.com/OWNER/qbit-swarm-cockpit</Project>
-  <TemplateURL>https://raw.githubusercontent.com/OWNER/qbit-swarm-cockpit/main/unraid/qbit-swarm-cockpit.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/OWNER/qbit-swarm-cockpit/main/public/icon.svg</Icon>
+  <Support>https://github.com/OmkarKirpan/qbit-swarm-cockpit/issues</Support>
+  <Project>https://github.com/OmkarKirpan/qbit-swarm-cockpit</Project>
+  <TemplateURL>https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/unraid/qbit-swarm-cockpit.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/public/icon.svg</Icon>
   <Overview>Live qBittorrent telemetry, integrity checks, and a mobile companion.</Overview>
   <Category>Downloaders: Tools:Utilities</Category>
   <WebUI>http://[IP]:[PORT:4777]/</WebUI>
