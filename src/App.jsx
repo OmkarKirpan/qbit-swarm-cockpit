@@ -364,8 +364,8 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        <header className="grid min-h-[64px] grid-cols-1 items-center gap-3.5 border-b border-rule bg-ground px-4 py-3 md:px-7 xl:grid-cols-[auto_minmax(0,1fr)_auto]">
-          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+        <header className="grid min-h-[64px] grid-cols-1 items-center gap-3.5 border-b border-rule bg-ground px-4 py-3 md:px-7 xl:grid-cols-[minmax(0,1fr)_auto] min-[112rem]:grid-cols-[auto_minmax(320px,1fr)_auto]">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5 xl:col-start-1 xl:row-start-1">
             <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true" className="shrink-0">
               <rect x="1" y="1" width="9" height="9" rx="2.5" fill="#c6f24e" />
               <rect x="12" y="1" width="9" height="9" rx="2.5" fill="#38bdf8" />
@@ -412,7 +412,7 @@ export default function App() {
             />
           </div>
 
-          <form onSubmit={handleCommandSubmit} className="flex min-w-0 items-center gap-2" autoComplete="off">
+          <form onSubmit={handleCommandSubmit} className="flex min-w-0 items-center gap-2 xl:col-span-2 xl:row-start-2 min-[112rem]:col-span-1 min-[112rem]:col-start-2 min-[112rem]:row-start-1" autoComplete="off">
             <div className="relative flex min-w-0 flex-1 items-center">
               <Terminal size={14} strokeWidth={1.75} className="pointer-events-none absolute left-3.5 text-faint" />
               <input
@@ -436,7 +436,7 @@ export default function App() {
             </motion.button>
           </form>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 xl:col-start-2 xl:row-start-1 xl:justify-end min-[112rem]:col-start-3">
             <div
               className="inline-flex rounded-full bg-raised p-0.5"
               role="group"

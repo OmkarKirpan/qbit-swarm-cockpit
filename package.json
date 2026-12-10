@@ -1,6 +1,6 @@
 {
   "name": "qbit-swarm-cockpit",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "Live 3D/2D dashboard, payload verification and phone remote for qBittorrent v5+",
   "author": {
     "name": "Omkar Kirpan",

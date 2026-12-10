@@ -1,7 +1,7 @@
 {
   "name": "qbit-swarm-cockpit",
   "displayName": "Swarm Cockpit",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "Monitor and control qBittorrent through Swarm Cockpit: torrent progress, peers, trackers, verification, and plain-language rules.",
   "author": {
     "name": "Omkar Kirpan",
