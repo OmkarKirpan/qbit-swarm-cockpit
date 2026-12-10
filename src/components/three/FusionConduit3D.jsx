@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { PALETTE } from '../../lib/format';
 import { disposeThreeScene } from '../../lib/geo3d';
@@ -137,6 +137,7 @@ export function FusionConduit3D({
   const containerRef = useRef(null);
   const targetsRef = useRef({ ethMbps, hotMbps, upMbps, dualLink });
   const sceneObjectsRef = useRef(null);
+  const [contextGen, setContextGen] = useState(0);
 
   targetsRef.current = { ethMbps, hotMbps, upMbps, dualLink };
 
@@ -165,7 +166,16 @@ export function FusionConduit3D({
       'aria-label',
       '3D GPU particle conduit showing smooth packet velocity'
     );
-    container.appendChild(renderer.domElement);
+    const dom = renderer.domElement;
+    const onContextLost = (ev) => {
+      ev.preventDefault();
+    };
+    const onContextRestored = () => {
+      setContextGen((g) => g + 1);
+    };
+    dom.addEventListener('webglcontextlost', onContextLost, false);
+    dom.addEventListener('webglcontextrestored', onContextRestored, false);
+    container.appendChild(dom);
 
     const yRails = buildYConduitRails();
     const straightRails = buildStraightConduitRails();
@@ -274,13 +284,15 @@ export function FusionConduit3D({
     return () => {
       timer.disconnect();
       ro.disconnect();
+      dom.removeEventListener('webglcontextlost', onContextLost, false);
+      dom.removeEventListener('webglcontextrestored', onContextRestored, false);
       disposeThreeScene(scene, renderer);
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
+      if (dom.parentNode === container) {
+        container.removeChild(dom);
       }
       sceneObjectsRef.current = null;
     };
-  }, []);
+  }, [contextGen]);
 
   useEffect(() => {
     const objs = sceneObjectsRef.current;
@@ -289,7 +301,7 @@ export function FusionConduit3D({
     objs.yRails.visible = Boolean(dualLink);
     objs.straightRails.visible = !dualLink;
     objs.collar.position.x = dualLink ? -0.22 : 0.0;
-  }, [dualLink]);
+  }, [dualLink, contextGen]);
 
   return (
     <div ref={containerRef} className="relative h-[42px] w-full overflow-hidden rounded-lg bg-ground" />

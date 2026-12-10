@@ -1,5 +1,37 @@
 import { useState, useEffect, useCallback } from 'react';
 
+function mergeIncomingSnapshot(prev, next) {
+  if (!next) return prev;
+  if (
+    next.pieces &&
+    next.pieces.raw === undefined &&
+    prev?.pieces?.raw !== undefined &&
+    prev?.selectedHash === next.selectedHash
+  ) {
+    return {
+      ...next,
+      pieces: {
+        ...next.pieces,
+        raw: prev.pieces.raw
+      }
+    };
+  }
+  return next;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const commaIdx = dataUrl.indexOf(',');
+      resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(new Error('Failed to read .torrent file'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export function useSwarmTelemetry() {
   const [snapshot, setSnapshot] = useState(null);
   const [bannerError, setBannerError] = useState('');
@@ -9,14 +41,18 @@ export function useSwarmTelemetry() {
     let es = null;
     let retryTimer = null;
 
-    fetch('/api/snapshot')
-      .then(r => r.json())
-      .then(data => {
-        if (active) setSnapshot(data);
-      })
-      .catch(() => {
-        if (active) setBannerError('Connecting to Swarm Cockpit telemetry server…');
-      });
+    const hydrateFullSnapshot = () => {
+      fetch('/api/snapshot')
+        .then((r) => r.json())
+        .then((data) => {
+          if (active) setSnapshot((prev) => mergeIncomingSnapshot(prev, data));
+        })
+        .catch(() => {
+          if (active) setBannerError('Connecting to Swarm Cockpit telemetry server…');
+        });
+    };
+
+    hydrateFullSnapshot();
 
     const connect = () => {
       es = new EventSource('/api/stream');
@@ -24,7 +60,12 @@ export function useSwarmTelemetry() {
         if (!active) return;
         try {
           const parsed = JSON.parse(ev.data);
-          setSnapshot(parsed);
+          setSnapshot((prev) => {
+            if (parsed?.pieces && parsed.pieces.raw === undefined && prev?.pieces?.raw === undefined) {
+              hydrateFullSnapshot();
+            }
+            return mergeIncomingSnapshot(prev, parsed);
+          });
           setBannerError('');
         } catch {
           // ignore malformed frame
@@ -60,7 +101,7 @@ export function useSwarmTelemetry() {
       throw new Error(msg);
     }
     setBannerError('');
-    if (data.snapshot) setSnapshot(data.snapshot);
+    if (data.snapshot) setSnapshot((prev) => mergeIncomingSnapshot(prev, data.snapshot));
     return data;
   }, []);
 
@@ -69,11 +110,8 @@ export function useSwarmTelemetry() {
 
   const uploadTorrent = useCallback(async (file) => {
     if (!file) return;
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-    return postJson('/api/add-torrent', { fileName: file.name, fileBase64: btoa(binary) });
+    const fileBase64 = await readFileAsBase64(file);
+    return postJson('/api/add-torrent', { fileName: file.name, fileBase64 });
   }, [postJson]);
 
   const addMagnet = useCallback((magnet) => postJson('/api/add-torrent', { magnet }), [postJson]);

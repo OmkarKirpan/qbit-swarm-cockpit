@@ -7,7 +7,7 @@ const COCKPIT_BASE = process.env.COCKPIT_URL || 'http://127.0.0.1:4777';
 const TOOLS = [
   {
     name: 'get_swarm_telemetry',
-    description: 'Get live dual-link (Ethernet + Hotspot) Mbit/s, Hotspot GiB consumed, torrent progress/ETA, peer slot utilization, top contributing countries, and armed conditional triggers.',
+    description: 'Get live link mode (Dual-Link vs Single-Link), adapter Mbit/s, Hotspot GiB consumed, torrent progress/ETA, drive unpack headroom, MD5 verification status, tracker summary, peer slot utilization, top contributing countries, and armed conditional triggers.',
     inputSchema: { type: 'object', properties: {} }
   },
   {
@@ -33,8 +33,21 @@ const TOOLS = [
   },
   {
     name: 'audit_torrent_executables',
-    description: 'Inspect scripts and executables inside the active torrent: returns SHA-256 hashes, Windows Authenticode signature status, VirusTotal hash URLs, and safe plain-text script contents.',
+    description: 'Inspect scripts, executables, and .md5 archive manifests inside the active torrent: returns SHA-256 hashes, Windows Authenticode signature status, VirusTotal hash URLs, safe plain-text script contents, and per-file MD5 checksum status.',
     inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'manage_peers_and_integrity',
+    description: 'Ban a peer endpoint (ip:port), dial a direct peer (ip:port), add a custom tracker URL, or force a SHA-1 piece recheck on the active torrent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        banPeer: { type: 'string', description: 'Peer ip:port to ban for this session' },
+        addPeer: { type: 'string', description: 'Peer ip:port to directly dial' },
+        addTracker: { type: 'string', description: 'Custom udp:// or http(s):// tracker URL to add' },
+        recheckTorrent: { type: 'boolean', description: 'Force SHA-1 piece integrity recheck on active torrent' }
+      }
+    }
   },
   {
     name: 'run_cockpit_command',
@@ -70,16 +83,28 @@ async function callTool(name, args = {}) {
   if (name === 'get_swarm_telemetry') {
     const s = await cockpitGet('/api/snapshot');
     const active = s.torrents?.find(t => t.hash === s.selectedHash);
+    const trackers = s.trackers || [];
     return {
       time: s.time,
       qbitOnline: s.qbitOnline,
-      netMergeActive: s.netMerge?.active,
-      adapters: s.netMerge?.adapters,
+      dualLinkAvailable: Boolean(s.netMerge?.dualLinkAvailable),
+      dualLinkActive: Boolean(s.netMerge?.dualLinkActive),
+      netMergeActive: Boolean(s.netMerge?.active),
+      primaryLink: s.netMerge?.primaryLink || null,
+      adapters: s.netMerge?.adapters || [],
       metering: s.metering,
       activeTorrent: active || null,
+      storage: s.storage || null,
+      md5Summary: s.md5Summary || null,
+      trackersSummary: {
+        total: trackers.length,
+        working: trackers.filter((t) => t.status === 2).length,
+        reportedSeeds: trackers.reduce((sum, t) => sum + (t.seeds || 0), 0)
+      },
       peerTotals: s.peerTotals,
       topCountries: s.topCountries,
       automationRules: s.automationRules,
+      companionEndpoints: s.companionEndpoints || [],
       tailscaleUrl: s.tailscaleUrl
     };
   }
@@ -101,7 +126,39 @@ async function callTool(name, args = {}) {
   }
   if (name === 'audit_torrent_executables') {
     const s = await cockpitGet('/api/snapshot');
-    return { findings: s.securityFindings || [] };
+    return {
+      findings: s.securityFindings || [],
+      md5Summary: s.md5Summary || null,
+      fileMd5: (s.files || [])
+        .filter((f) => f.md5)
+        .map((f) => ({
+          file: f.shortName,
+          size: f.size,
+          progress: f.progress,
+          md5: f.md5
+        }))
+    };
+  }
+  if (name === 'manage_peers_and_integrity') {
+    const actionsRun = [];
+    if (args.banPeer) {
+      await cockpitPost('/api/action', { type: 'banPeer', peer: args.banPeer });
+      actionsRun.push(`banPeer:${args.banPeer}`);
+    }
+    if (args.addPeer) {
+      await cockpitPost('/api/action', { type: 'addPeer', peer: args.addPeer });
+      actionsRun.push(`addPeer:${args.addPeer}`);
+    }
+    if (args.addTracker) {
+      await cockpitPost('/api/action', { type: 'addTracker', url: args.addTracker });
+      actionsRun.push(`addTracker:${args.addTracker}`);
+    }
+    if (args.recheckTorrent) {
+      await cockpitPost('/api/action', { type: 'torrentControl', op: 'recheck' });
+      actionsRun.push('recheckTorrent');
+    }
+    const s = await cockpitGet('/api/snapshot');
+    return { ok: true, actionsRun, latestLog: s.copilotLog?.slice(0, 3) };
   }
   if (name === 'run_cockpit_command') {
     const res = await cockpitPost('/api/command', { command: args.command });
@@ -134,7 +191,7 @@ rl.on('line', async (line) => {
       return sendResponse(msg.id, {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'qbit-swarm-cockpit-mcp', version: '2.0.0' }
+        serverInfo: { name: 'qbit-swarm-cockpit-mcp', version: '3.0.0' }
       });
     }
     if (msg.method === 'tools/list') {

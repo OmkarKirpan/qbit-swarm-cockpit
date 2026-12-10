@@ -12,18 +12,30 @@ export function formatRate(bytesPerSec) {
   return `${(bytesPerSec / 1024).toFixed(1)} KiB/s`;
 }
 
-export function formatEtaWithIST(etaSeconds, short = false) {
+function resolveLocalTzTag(d) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
+    const raw = parts.find((p) => p.type === 'timeZoneName')?.value || '';
+    if ((raw === 'GMT+5:30' || raw === 'UTC+5:30') && d.getTimezoneOffset() === -330) return 'IST';
+    return raw || 'LOCAL';
+  } catch {
+    return d.getTimezoneOffset() === -330 ? 'IST' : 'LOCAL';
+  }
+}
+
+export function formatEtaWithLocalTime(etaSeconds, short = false) {
   if (!etaSeconds || etaSeconds >= 8640000 || etaSeconds < 0) return 'window unbounded';
   const h = Math.floor(etaSeconds / 3600);
   const m = Math.floor((etaSeconds % 3600) / 60);
   const dur = h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
   if (short) return `${dur} left`;
   const arrival = new Date(Date.now() + etaSeconds * 1000);
-  const ist = new Date(arrival.getTime() + (330 + arrival.getTimezoneOffset()) * 60000);
-  const hh = String(ist.getHours()).padStart(2, '0');
-  const mm = String(ist.getMinutes()).padStart(2, '0');
-  return `${dur} (ETA ${hh}:${mm} IST)`;
+  const hh = String(arrival.getHours()).padStart(2, '0');
+  const mm = String(arrival.getMinutes()).padStart(2, '0');
+  return `${dur} (ETA ${hh}:${mm} ${resolveLocalTzTag(arrival)})`;
 }
+
+export const formatEtaWithIST = formatEtaWithLocalTime;
 
 export const PALETTE = {
   ground: '#000000',

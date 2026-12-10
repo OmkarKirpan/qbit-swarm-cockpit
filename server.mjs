@@ -1,19 +1,28 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(zlib.gzip);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 4777);
-const QBIT_BASE = process.env.QBIT_URL || 'http://127.0.0.1:18080';
-const NET_MERGE_BIN = 'C:\\Program Files\\net-merge\\net-merge.exe';
+const QBIT_BASE = (process.env.QBIT_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+const QBIT_USER = process.env.QBIT_USER || 'admin';
+const QBIT_PASS = process.env.QBIT_PASS || '';
+const WIN_DEFAULT_NET_MERGE = 'C:\\Program Files\\net-merge\\net-merge.exe';
+const NET_MERGE_BIN =
+  process.env.NET_MERGE_BIN ||
+  (process.platform === 'win32' && existsSync(WIN_DEFAULT_NET_MERGE)
+    ? WIN_DEFAULT_NET_MERGE
+    : 'net-merge');
 const STATE_FILE = path.join(__dirname, 'cockpit-state.json');
 
 const MIME_TYPES = {
@@ -76,11 +85,17 @@ let md5InFlight = null; // { cacheKey, fileName, pct }
 let md5WorkerActive = false;
 
 let cachedPieces = { hash: '', ts: 0, raw: '', counts: { missing: 0, active: 0, done: 0 }, total: 0 };
+let piecesSeq = 1;
+let lastPiecesRaw = '';
+let lastPiecesHash = '';
 let cachedInterfaces = { ts: 0, list: [] };
 let cachedDetectedAdapters = { ts: 0, list: [] };
 let cachedTrackers = { hash: '', ts: 0, list: [] };
 let cachedMainState = { ts: 0, data: {} };
 let cachedDriveStats = { path: '', ts: 0, freeBytes: 0, totalBytes: 0, driveRoot: '' };
+let cachedCompanionEndpoints = { ts: 0, list: [] };
+let qbitSidCookie = '';
+let qbitLoginInFlight = null;
 
 const historyRing = [];
 let history15m = [];
@@ -91,14 +106,26 @@ let sessionBucketTicks = 30;
 let pendingChartEvent = null;
 const copilotLog = [];
 
-function nowIST() {
-  const d = new Date();
-  const ist = new Date(d.getTime() + (330 + d.getTimezoneOffset()) * 60000);
-  const hh = String(ist.getHours()).padStart(2, '0');
-  const mm = String(ist.getMinutes()).padStart(2, '0');
-  const ss = String(ist.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss} IST`;
+function resolveLocalTzTag(d = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(d);
+    const raw = parts.find((p) => p.type === 'timeZoneName')?.value || '';
+    if ((raw === 'GMT+5:30' || raw === 'UTC+5:30') && d.getTimezoneOffset() === -330) return 'IST';
+    return raw || 'LOCAL';
+  } catch {
+    return d.getTimezoneOffset() === -330 ? 'IST' : 'LOCAL';
+  }
 }
+
+function nowLocalTime() {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss} ${resolveLocalTzTag(d)}`;
+}
+
+const nowIST = nowLocalTime;
 
 function pushLog(kind, title, detail) {
   const entry = {
@@ -162,6 +189,11 @@ async function savePersistentState() {
 }
 
 function getCompanionEndpoints() {
+  const now = Date.now();
+  if (now - cachedCompanionEndpoints.ts < 10000 && cachedCompanionEndpoints.list.length > 0) {
+    return cachedCompanionEndpoints.list;
+  }
+
   const nets = os.networkInterfaces();
   const endpoints = [];
 
@@ -216,6 +248,7 @@ function getCompanionEndpoints() {
   // Sort LAN & Hotspot before Tailscale so local zero-app links come first
   const rank = { lan: 0, hotspot: 1, tailscale: 2 };
   endpoints.sort((a, b) => (rank[a.kind] ?? 3) - (rank[b.kind] ?? 3));
+  cachedCompanionEndpoints = { ts: now, list: endpoints };
   return endpoints;
 }
 
@@ -233,8 +266,104 @@ function isAllowedClientIp(remoteAddress = '') {
   return false;
 }
 
-async function qbitGet(endpoint) {
+function extractHostname(hostHeader = '') {
+  const trimmed = String(hostHeader || '').trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end > 1 ? trimmed.slice(1, end) : trimmed;
+  }
+  return trimmed.split(':')[0];
+}
+
+function isAllowedHostHeader(hostHeader = '') {
+  const host = extractHostname(hostHeader);
+  if (!host) return false;
+  if (host === 'localhost') return true;
+  return isAllowedClientIp(host);
+}
+
+function isAllowedMutationRequest(req) {
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite === 'cross-site') return false;
+
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      if (!isAllowedHostHeader(parsed.host)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildQbitHeaders(extra = {}) {
+  const headers = {
+    Referer: QBIT_BASE,
+    Origin: QBIT_BASE,
+    ...extra
+  };
+  if (qbitSidCookie) {
+    headers.Cookie = qbitSidCookie;
+  }
+  return headers;
+}
+
+async function qbitLogin() {
+  if (qbitLoginInFlight) return qbitLoginInFlight;
+  qbitLoginInFlight = (async () => {
+    try {
+      const body = new URLSearchParams({ username: QBIT_USER, password: QBIT_PASS });
+      const res = await fetch(`${QBIT_BASE}/api/v2/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Referer: QBIT_BASE,
+          Origin: QBIT_BASE
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(3500)
+      });
+      const setCookies =
+        typeof res.headers.getSetCookie === 'function'
+          ? res.headers.getSetCookie()
+          : [res.headers.get('set-cookie')].filter(Boolean);
+      for (const raw of setCookies) {
+        const m = String(raw).match(/\bSID=([^;\s]+)/);
+        if (m) {
+          qbitSidCookie = `SID=${m[1]}`;
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      qbitLoginInFlight = null;
+    }
+  })();
+  return qbitLoginInFlight;
+}
+
+async function qbitFetch(endpoint, init = {}, allowRetry = true) {
   const res = await fetch(`${QBIT_BASE}${endpoint}`, {
+    ...init,
+    headers: buildQbitHeaders(init.headers || {})
+  });
+  if ((res.status === 403 || res.status === 401) && allowRetry) {
+    const loggedIn = await qbitLogin();
+    if (loggedIn) {
+      return qbitFetch(endpoint, init, false);
+    }
+  }
+  return res;
+}
+
+async function qbitGet(endpoint) {
+  const res = await qbitFetch(endpoint, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(3500)
   });
@@ -252,7 +381,7 @@ async function qbitPost(endpoint, paramsObj = {}) {
   for (const [k, v] of Object.entries(paramsObj)) {
     body.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
   }
-  const res = await fetch(`${QBIT_BASE}${endpoint}`, {
+  const res = await qbitFetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
     body: body.toString(),
@@ -516,7 +645,13 @@ async function evaluateTorrentMd5Manifests(torrent, files) {
           continue;
         }
 
-        const cacheKey = `${resolved.toLowerCase()}|${targetFile.size}`;
+        const legacyKey = `${resolved.toLowerCase()}|${targetFile.size}`;
+        const st = await fs.stat(resolved).catch(() => null);
+        const cacheKey = st ? `${legacyKey}|${Math.floor(st.mtimeMs)}` : legacyKey;
+        if (!md5AuditCache[cacheKey] && md5AuditCache[legacyKey]) {
+          md5AuditCache[cacheKey] = md5AuditCache[legacyKey];
+          delete md5AuditCache[legacyKey];
+        }
         const cached = md5AuditCache[cacheKey];
         if (cached) {
           statusByIndex.set(targetFile.index, {
@@ -788,10 +923,27 @@ async function recycleStalledPeers(hash, currentMaxPerTorrent) {
 }
 
 let latestSnapshot = null;
+let snapshotInFlight = null;
+let pendingHistoryRecord = false;
 
-async function collectSnapshot() {
+async function collectSnapshot({ recordHistory = false } = {}) {
+  if (recordHistory) pendingHistoryRecord = true;
+  if (snapshotInFlight) return snapshotInFlight;
+
+  snapshotInFlight = (async () => {
+    const shouldRecordHistory = pendingHistoryRecord || historyRing.length === 0;
+    pendingHistoryRecord = false;
+    return await runCollectSnapshot(shouldRecordHistory);
+  })().finally(() => {
+    snapshotInFlight = null;
+  });
+
+  return snapshotInFlight;
+}
+
+async function runCollectSnapshot(shouldRecordHistory) {
   const now = Date.now();
-  const dtSec = Math.min(3, Math.max(0, (now - lastMeterTickMs) / 1000));
+  const dtSec = Math.min(6, Math.max(0, (now - lastMeterTickMs) / 1000));
   lastMeterTickMs = now;
 
   try {
@@ -885,10 +1037,16 @@ async function collectSnapshot() {
           else if (piecesData[i] === 1) active++;
           else missing++;
         }
+        const nextRaw = piecesData.join('');
+        if (nextRaw !== lastPiecesRaw || activeTorrent.hash !== lastPiecesHash) {
+          piecesSeq += 1;
+          lastPiecesRaw = nextRaw;
+          lastPiecesHash = activeTorrent.hash;
+        }
         cachedPieces = {
           hash: activeTorrent.hash,
           ts: now,
-          raw: piecesData.join(''),
+          raw: nextRaw,
           counts: { missing, active, done },
           total: piecesData.length
         };
@@ -1004,22 +1162,27 @@ async function collectSnapshot() {
       .sort((a, b) => (b.dlSpeed - a.dlSpeed) || (b.count - a.count))
       .slice(0, 6);
 
-    const point = {
-      t: nowIST(),
-      ethDownMbps: ethAdapter ? ethAdapter.downMbps : Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
-      hotDownMbps: hotAdapter ? hotAdapter.downMbps : 0,
-      qbitDownMbps: Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
-      qbitUpMbps: Number(((transfer.up_info_speed * 8) / 1e6).toFixed(2))
-    };
-    if (pendingChartEvent) {
-      point.event = pendingChartEvent;
-      pendingChartEvent = null;
+    if (shouldRecordHistory) {
+      const point = {
+        t: nowIST(),
+        ethDownMbps: ethAdapter ? ethAdapter.downMbps : Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
+        hotDownMbps: hotAdapter ? hotAdapter.downMbps : 0,
+        qbitDownMbps: Number(((transfer.dl_info_speed * 8) / 1e6).toFixed(2)),
+        qbitUpMbps: Number(((transfer.up_info_speed * 8) / 1e6).toFixed(2))
+      };
+      if (pendingChartEvent) {
+        point.event = pendingChartEvent;
+        pendingChartEvent = null;
+      }
+      recordHistoryPoint(point);
     }
-    recordHistoryPoint(point);
 
     const activeTotalBytes = activeTorrent ? (activeTorrent.total_size || activeTorrent.size || 0) : 0;
+    const activeWantedBytes = activeTorrent ? (activeTorrent.size || activeTotalBytes) : 0;
     const remainingDlBytes = activeTorrent
-      ? Math.max(0, Math.round(activeTotalBytes * (1 - (activeTorrent.progress || 0))))
+      ? (Number.isFinite(activeTorrent.amount_left)
+          ? Math.max(0, activeTorrent.amount_left)
+          : Math.max(0, Math.round(activeWantedBytes * (1 - (activeTorrent.progress || 0)))))
       : 0;
     const freeDiskBytes = cachedDriveStats.freeBytes || Number(cachedMainState.data.free_space_on_disk || 0);
     const afterDlFreeBytes = freeDiskBytes - remainingDlBytes;
@@ -1028,7 +1191,7 @@ async function collectSnapshot() {
         ? 'unknown'
         : afterDlFreeBytes < 2 * (1024 ** 3)
           ? 'low_dl'
-          : afterDlFreeBytes < activeTotalBytes * 1.05
+          : afterDlFreeBytes < activeWantedBytes * 1.05
             ? 'tight_unpack'
             : 'healthy';
 
@@ -1040,12 +1203,14 @@ async function collectSnapshot() {
       else if (v.state === 'verifying') md5Totals.verifying = `${v.pct || 0}%`;
     }
 
+    const endpoints = getCompanionEndpoints();
+
     latestSnapshot = {
       time: nowIST(),
       autopilotEnabled,
       qbitOnline: true,
-      companionEndpoints: getCompanionEndpoints(),
-      tailscaleUrl: getCompanionEndpoints().find(e => e.kind === 'tailscale')?.url || null,
+      companionEndpoints: endpoints,
+      tailscaleUrl: endpoints.find(e => e.kind === 'tailscale')?.url || null,
       metering: {
         ethBytes: ethSessionBytes,
         hotspotBytes: hotspotSessionBytes,
@@ -1058,6 +1223,8 @@ async function collectSnapshot() {
         hash: t.hash,
         name: t.name,
         size: t.total_size || t.size,
+        wantedSize: t.size || t.total_size || 0,
+        amountLeft: Number.isFinite(t.amount_left) ? t.amount_left : undefined,
         progress: t.progress,
         dlSpeed: t.dlspeed,
         upSpeed: t.upspeed,
@@ -1125,6 +1292,7 @@ async function collectSnapshot() {
       },
       topCountries,
       pieces: {
+        seq: piecesSeq,
         total: pieces.total,
         counts: pieces.counts,
         raw: pieces.raw
@@ -1149,12 +1317,13 @@ async function collectSnapshot() {
       copilotLog
     };
   } catch (err) {
+    const endpoints = getCompanionEndpoints();
     latestSnapshot = {
       time: nowIST(),
       autopilotEnabled,
       qbitOnline: false,
-      companionEndpoints: getCompanionEndpoints(),
-      tailscaleUrl: getCompanionEndpoints().find(e => e.kind === 'tailscale')?.url || null,
+      companionEndpoints: endpoints,
+      tailscaleUrl: endpoints.find(e => e.kind === 'tailscale')?.url || null,
       error: err.message,
       metering: {
         ethBytes: ethSessionBytes,
@@ -1165,14 +1334,61 @@ async function collectSnapshot() {
       },
       automationRules,
       torrents: [],
+      selectedHash,
+      transfer: {
+        dlSpeed: 0,
+        upSpeed: 0,
+        dlData: 0,
+        upData: 0,
+        dlLimit: 0,
+        upLimit: 0,
+        dhtNodes: 0,
+        status: 'disconnected',
+        extIpv4: '',
+        extIpv6: ''
+      },
+      prefs: {
+        interfaceName: 'Any interface',
+        interfaceId: '',
+        listenPort: 0,
+        upnp: false,
+        maxConnec: 500,
+        maxConnecPerTorrent: 100,
+        upLimit: 0,
+        dlLimit: 0,
+        btProtocol: 0,
+        resolveCountries: true
+      },
+      storage: {
+        driveRoot: cachedDriveStats.driveRoot || '',
+        freeBytes: cachedDriveStats.freeBytes || 0,
+        totalBytes: cachedDriveStats.totalBytes || 0,
+        remainingDlBytes: 0,
+        afterDlFreeBytes: cachedDriveStats.freeBytes || 0,
+        unpackHeadroom: 'unknown',
+        queuedIoJobs: 0,
+        avgQueueMs: 0,
+        bufferBytes: 0,
+        readCacheHits: 0,
+        writeCacheOverload: 0,
+        wastedBytes: 0
+      },
+      md5Summary: { verified: 0, total: 0, verifying: null, mismatch: 0 },
+      trackers: [],
+      interfaces: cachedInterfaces.list,
       peers: [],
       peerTotals: { connected: 0, activeDl: 0, stalled60s: 0, ethPeers: 0, hotPeers: 0, geoResolved: 0 },
       topCountries: [],
-      pieces: { total: 0, counts: { missing: 0, active: 0, done: 0 }, raw: '' },
+      pieces: { seq: piecesSeq, total: 0, counts: { missing: 0, active: 0, done: 0 }, raw: '' },
       files: [],
       securityFindings: [],
       netMerge: await getNetMergeStatus(),
       history: historyRing,
+      historyWindows: {
+        '90s': historyRing,
+        '15m': history15m.length >= 2 ? history15m : historyRing,
+        session: historySession.length >= 2 ? historySession : (history15m.length >= 2 ? history15m : historyRing)
+      },
       copilotLog
     };
   }
@@ -1198,17 +1414,24 @@ async function evaluateAutomationRules() {
 
     let fire = false;
     let reason = '';
+    const ruleTorrent = rule.torrentHash
+      ? snap.torrents?.find((t) => t.hash === rule.torrentHash) || null
+      : active;
 
     if (rule.kind === 'hotspot_gib' && snap.metering.hotspotGiB >= rule.threshold) {
       fire = true;
       reason = `Hotspot reached ${snap.metering.hotspotGiB.toFixed(2)} GiB (threshold ${rule.threshold} GiB).`;
-    } else if (rule.kind === 'progress_pct' && active && (active.progress * 100) >= rule.threshold) {
+    } else if (rule.kind === 'progress_pct' && ruleTorrent && (ruleTorrent.progress * 100) >= rule.threshold) {
       fire = true;
-      reason = `Torrent reached ${(active.progress * 100).toFixed(1)}% (threshold ${rule.threshold}%).`;
-    } else if (rule.kind === 'torrent_done' && active && active.progress >= 1) {
+      reason = `Torrent "${ruleTorrent.name}" reached ${(ruleTorrent.progress * 100).toFixed(1)}% (threshold ${rule.threshold}%).`;
+    } else if (rule.kind === 'torrent_done' && ruleTorrent && ruleTorrent.progress >= 1) {
       fire = true;
-      reason = `Torrent "${active.name}" reached 100%.`;
-    } else if (rule.kind === 'file_done' && snap.files?.length) {
+      reason = `Torrent "${ruleTorrent.name}" reached 100%.`;
+    } else if (
+      rule.kind === 'file_done' &&
+      snap.files?.length &&
+      (!rule.torrentHash || (active && rule.torrentHash === active.hash))
+    ) {
       const f = snap.files.find(x => x.shortName.toLowerCase().includes(rule.fileMatch.toLowerCase()));
       if (f && f.progress >= 1) {
         fire = true;
@@ -1221,16 +1444,17 @@ async function evaluateAutomationRules() {
     }
 
     if (fire) {
+      const targetTorrent = ruleTorrent || active;
       rule.triggered = rule.kind !== 'speed_below'; // speed_below can re-arm
       changed = true;
       if (rule.action === 'pause_netmerge') {
         await execFileAsync(NET_MERGE_BIN, ['off'], { timeout: 2500, windowsHide: true }).catch(() => {});
         pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Paused net-merge dual-link.`);
-      } else if (rule.action === 'pause_torrent' && active) {
-        await qbitPost('/api/v2/torrents/stop', { hashes: active.hash }).catch(() => qbitPost('/api/v2/torrents/pause', { hashes: active.hash }));
-        pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Paused active torrent.`);
-      } else if (rule.action === 'recover_swarm' && active) {
-        const res = await injectBestTrackers(active.hash).catch(() => ({ added: 0 }));
+      } else if (rule.action === 'pause_torrent' && targetTorrent) {
+        await qbitPost('/api/v2/torrents/stop', { hashes: targetTorrent.hash }).catch(() => qbitPost('/api/v2/torrents/pause', { hashes: targetTorrent.hash }));
+        pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Paused torrent.`);
+      } else if (rule.action === 'recover_swarm' && targetTorrent) {
+        const res = await injectBestTrackers(targetTorrent.hash).catch(() => ({ added: 0 }));
         pushLog('autopilot', `Rule fired: ${rule.label}`, `${reason} Injected ${res.added} trackers and reannounced.`);
       }
     }
@@ -1377,6 +1601,7 @@ async function executeNaturalCommand(rawText) {
       const rule = {
         id: `rule-${Date.now()}`,
         kind: 'file_done',
+        torrentHash: active?.hash || selectedHash || '',
         fileMatch: fileMatch.shortName,
         action: pauseTorrent ? 'pause_torrent' : 'pause_netmerge',
         label: `When ${fileMatch.shortName} hits 100% -> ${pauseTorrent ? 'pause torrent' : 'pause hotspot'}`,
@@ -1392,6 +1617,7 @@ async function executeNaturalCommand(rawText) {
       const rule = {
         id: `rule-${Date.now()}`,
         kind: 'torrent_done',
+        torrentHash: active?.hash || selectedHash || '',
         action: wantHotspot ? 'pause_netmerge' : 'pause_torrent',
         label: wantHotspot
           ? 'When torrent hits 100% -> pause dual-link hotspot'
@@ -1409,6 +1635,7 @@ async function executeNaturalCommand(rawText) {
       const rule = {
         id: `rule-${Date.now()}`,
         kind: 'speed_below',
+        torrentHash: active?.hash || selectedHash || '',
         threshold: thresh,
         action: 'recover_swarm',
         label: `If speed < ${thresh} Mbit/s for 30s -> inject trackers & reannounce`,
@@ -1425,6 +1652,7 @@ async function executeNaturalCommand(rawText) {
       const rule = {
         id: `rule-${Date.now()}`,
         kind: 'progress_pct',
+        torrentHash: active?.hash || selectedHash || '',
         threshold: thresh,
         action: /\bhotspot|bonding|merge\b/.test(lower) ? 'pause_netmerge' : 'pause_torrent',
         label: `At ${thresh}% completion -> ${/\bhotspot|bonding|merge\b/.test(lower) ? 'pause hotspot' : 'pause torrent'}`,
@@ -1606,49 +1834,114 @@ async function executeNaturalCommand(rawText) {
   return buildDiagnosticAnswer(snap, text);
 }
 
-// SSE Broadcast + Persistence Loops
-const sseClients = new Set();
+// Adaptive SSE Broadcast + Idle Backoff + Persistence Loops
+const sseClients = new Map(); // res -> { lastPiecesSeq }
+let lastClientActivityMs = Date.now();
 
-setInterval(async () => {
-  const snap = await collectSnapshot();
-  const payload = `data: ${JSON.stringify(snap)}\n\n`;
-  for (const res of sseClients) {
+function broadcastSnapshotToSse(snap) {
+  if (sseClients.size === 0 || !snap) return;
+  const curSeq = snap.pieces?.seq || 0;
+  let fullFrame = null;
+  let slimFrame = null;
+
+  for (const [clientRes, meta] of sseClients.entries()) {
     try {
-      res.write(payload);
+      if (meta.lastPiecesSeq !== curSeq) {
+        if (!fullFrame) fullFrame = `data: ${JSON.stringify(snap)}\n\n`;
+        clientRes.write(fullFrame);
+        meta.lastPiecesSeq = curSeq;
+      } else {
+        if (!slimFrame) {
+          const slimSnap = {
+            ...snap,
+            pieces: {
+              seq: curSeq,
+              total: snap.pieces?.total || 0,
+              counts: snap.pieces?.counts || { missing: 0, active: 0, done: 0 }
+            }
+          };
+          slimFrame = `data: ${JSON.stringify(slimSnap)}\n\n`;
+        }
+        clientRes.write(slimFrame);
+      }
     } catch {
-      sseClients.delete(res);
+      sseClients.delete(clientRes);
     }
   }
-}, 1000);
+}
+
+async function runTelemetryLoop() {
+  const snap = await collectSnapshot({ recordHistory: true });
+  broadcastSnapshotToSse(snap);
+  const isActive = sseClients.size > 0 || (Date.now() - lastClientActivityMs < 15000);
+  setTimeout(runTelemetryLoop, isActive ? 1000 : 5000);
+}
 
 setInterval(runAutopilotTick, 6000);
 setInterval(savePersistentState, 10000);
 
 function readBody(req, maxBytes = 15 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', chunk => {
-      data += chunk;
-      if (data.length > maxBytes) reject(new Error('Payload too large'));
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        req.destroy();
+        reject(new Error('Payload too large'));
+        return;
+      }
+      chunks.push(chunk);
     });
+
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
-        resolve(data ? JSON.parse(data) : {});
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
       } catch (e) {
         reject(e);
       }
     });
-    req.on('error', reject);
+
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
-function sendJson(res, code, obj) {
+function acceptsGzip(req) {
+  return /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+}
+
+async function sendJson(req, res, code, obj) {
+  const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+  if (buf.length > 1024 && acceptsGzip(req)) {
+    const gz = await gzipAsync(buf);
+    res.writeHead(code, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      Vary: 'Accept-Encoding',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(gz);
+  }
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
   });
-  res.end(JSON.stringify(obj));
+  res.end(buf);
 }
+
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.mjs', '.json', '.webmanifest', '.svg']);
 
 const server = http.createServer(async (req, res) => {
   if (!isAllowedClientIp(req.socket.remoteAddress)) {
@@ -1656,11 +1949,22 @@ const server = http.createServer(async (req, res) => {
     return res.end('Forbidden: Swarm Cockpit only accepts localhost, private LAN/Hotspot, and Tailscale connections.');
   }
 
+  if (!isAllowedHostHeader(req.headers.host || '')) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Forbidden: Invalid Host header.');
+  }
+
+  if (req.method === 'POST' && !isAllowedMutationRequest(req)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Forbidden: Cross-origin state mutation blocked.');
+  }
+
+  lastClientActivityMs = Date.now();
   const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
 
   if (req.method === 'GET' && url.pathname === '/api/snapshot') {
     const snap = latestSnapshot || await collectSnapshot();
-    return sendJson(res, 200, snap);
+    return sendJson(req, res, 200, snap);
   }
 
   if (req.method === 'GET' && url.pathname === '/api/stream') {
@@ -1669,8 +1973,12 @@ const server = http.createServer(async (req, res) => {
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive'
     });
-    if (latestSnapshot) res.write(`data: ${JSON.stringify(latestSnapshot)}\n\n`);
-    sseClients.add(res);
+    let initSeq = 0;
+    if (latestSnapshot) {
+      res.write(`data: ${JSON.stringify(latestSnapshot)}\n\n`);
+      initSeq = latestSnapshot.pieces?.seq || 0;
+    }
+    sseClients.set(res, { lastPiecesSeq: initSeq });
     req.on('close', () => sseClients.delete(res));
     return;
   }
@@ -1680,9 +1988,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const entry = await executeNaturalCommand(body.command);
       await collectSnapshot();
-      return sendJson(res, 200, { ok: true, entry, snapshot: latestSnapshot });
+      return sendJson(req, res, 200, { ok: true, entry, snapshot: latestSnapshot });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err.message });
+      return sendJson(req, res, 400, { ok: false, error: err.message });
     }
   }
 
@@ -1697,16 +2005,20 @@ const server = http.createServer(async (req, res) => {
         const buf = Buffer.from(body.fileBase64, 'base64');
         const fd = new FormData();
         fd.append('torrents', new Blob([buf], { type: 'application/x-bittorrent' }), body.fileName || 'upload.torrent');
-        const r = await fetch(`${QBIT_BASE}/api/v2/torrents/add`, { method: 'POST', body: fd });
+        const r = await qbitFetch('/api/v2/torrents/add', {
+          method: 'POST',
+          body: fd,
+          signal: AbortSignal.timeout(8000)
+        });
         if (!r.ok) throw new Error(`qBittorrent rejected .torrent upload (HTTP ${r.status})`);
         pushLog('command', `Loaded ${body.fileName || 'torrent file'}`, `Queued ${(buf.length / 1024).toFixed(1)} KiB .torrent file into qBittorrent.`);
       } else {
         throw new Error('Provide a magnet:? URI or .torrent file');
       }
       await collectSnapshot();
-      return sendJson(res, 200, { ok: true, snapshot: latestSnapshot });
+      return sendJson(req, res, 200, { ok: true, snapshot: latestSnapshot });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err.message });
+      return sendJson(req, res, 400, { ok: false, error: err.message });
     }
   }
 
@@ -1742,7 +2054,12 @@ const server = http.createServer(async (req, res) => {
         automationRules = automationRules.filter(r => r.id !== body.ruleId);
         await savePersistentState();
       } else if (type === 'selectTorrent') {
-        selectedHash = String(body.hash || '');
+        const nextHash = String(body.hash || '');
+        if (nextHash && nextHash !== selectedHash) {
+          peerIdleTicks.clear();
+          stallCounter = 0;
+        }
+        selectedHash = nextHash;
       } else if (type === 'filePriority') {
         await qbitPost('/api/v2/torrents/filePrio', {
           hash: body.hash || selectedHash,
@@ -1807,29 +2124,49 @@ const server = http.createServer(async (req, res) => {
       }
 
       await collectSnapshot();
-      return sendJson(res, 200, { ok: true, snapshot: latestSnapshot });
+      return sendJson(req, res, 200, { ok: true, snapshot: latestSnapshot });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err.message });
+      return sendJson(req, res, 400, { ok: false, error: err.message });
     }
   }
 
   // Static assets from Vite production build (dist/) with SPA fallback for / and /mobile
-  const distRoot = path.join(__dirname, 'dist');
-  const cleanPath = url.pathname.replace(/\/+$/, '') || '/';
+  const distRoot = path.resolve(__dirname, 'dist');
+  let decodedPathname = '';
+  try {
+    decodedPathname = decodeURIComponent(url.pathname);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad Request');
+  }
+  if (decodedPathname.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad Request');
+  }
+
+  const cleanPath = decodedPathname.replace(/\/+$/, '') || '/';
   const isSpaRoute = cleanPath === '/' || cleanPath === '/mobile';
-  const relPath = isSpaRoute ? 'index.html' : cleanPath.slice(1);
-  const safePath = path.normalize(path.join(distRoot, relPath));
-  if (!safePath.startsWith(distRoot)) {
-    res.writeHead(403);
+  const relPath = isSpaRoute ? 'index.html' : cleanPath.replace(/^[/\\]+/, '');
+  const safePath = path.resolve(distRoot, relPath);
+  if (safePath !== distRoot && !safePath.startsWith(distRoot + path.sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Forbidden');
   }
   try {
     const content = await fs.readFile(safePath);
     const ext = path.extname(safePath).toLowerCase();
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
       'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600'
-    });
+    };
+    if (content.length > 1024 && COMPRESSIBLE_EXTS.has(ext) && acceptsGzip(req)) {
+      const gz = await gzipAsync(content);
+      headers['Content-Encoding'] = 'gzip';
+      headers.Vary = 'Accept-Encoding';
+      res.writeHead(200, headers);
+      return res.end(gz);
+    }
+    res.writeHead(200, headers);
     res.end(content);
   } catch {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1839,11 +2176,12 @@ const server = http.createServer(async (req, res) => {
 
 await loadPersistentState();
 await ensureGeoIpEnabled();
-pushLog('system', 'Swarm Cockpit v2 online', 'GeoIP compass sectors, native Hotspot GiB guard, live tracker injector, SHA-256/Authenticode verifier, and Tailscale phone bridge armed.');
-await collectSnapshot();
+pushLog('system', 'Swarm Cockpit v3 online', 'GeoIP compass sectors, native Hotspot GiB guard, live tracker injector, SHA-256/Authenticode + MD5 verifier, and Tailscale phone bridge armed.');
+await collectSnapshot({ recordHistory: true });
+setTimeout(runTelemetryLoop, 1000);
 
-// Listen on 0.0.0.0 with strict localhost + private LAN/Hotspot + Tailscale IP guard
+// Listen on 0.0.0.0 with strict localhost + private LAN/Hotspot + Tailscale IP & Host/Origin guard
 server.listen(PORT, '0.0.0.0', () => {
   const eps = getCompanionEndpoints().map(e => `${e.label}: ${e.url}`).join(' | ');
-  console.log(`Swarm Cockpit v2 running on http://127.0.0.1:${PORT}${eps ? ` (${eps})` : ''}`);
+  console.log(`Swarm Cockpit v3 running on http://127.0.0.1:${PORT}${eps ? ` (${eps})` : ''}`);
 });

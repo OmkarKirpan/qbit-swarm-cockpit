@@ -30,8 +30,8 @@ export function PieceWafer({
   const combinedResetSeq = externalResetSeq + localResetSeq;
   const [readout, setReadout] = useState(
     mode === '3d'
-      ? 'Drag to tilt 3D wafer · Scroll to zoom · Click any voxel to cycle file priority'
-      : 'Hover wafer cells to inspect piece offset; click any cell to cycle its file priority'
+      ? 'Drag to tilt 3D wafer · Scroll to zoom · Click any voxel to toggle High priority boost'
+      : 'Hover wafer cells to inspect piece offset; click any cell to toggle High priority boost'
   );
   const canvasRef = useRef(null);
   const geomRef = useRef({ cols: 1, rows: 1, cellW: 1, cellH: 1, pad: 10, total: 0 });
@@ -271,7 +271,7 @@ export function PieceWafer({
         ) : (
           <canvas
             ref={canvasRef}
-            aria-label="Interactive 1-to-1 piece state wafer matrix; click cells to cycle owning file priority"
+            aria-label="Interactive 1-to-1 piece state wafer matrix; click cells to toggle High priority boost"
             onMouseMove={(e) => {
               const idx = pieceFromEvent(e);
               if (idx === null || !pieces?.raw) return;
@@ -283,21 +283,21 @@ export function PieceWafer({
               if (owner) onHighlightFile(owner.index);
               setReadout(
                 `Piece #${idx.toLocaleString()} @ ${formatBytes(idx * pieceBytes)} · ${statusLabel}${
-                  owner ? ` · ${owner.shortName} [${prioName(owner.priority)}] (click to cycle)` : ''
+                  owner ? ` · ${owner.shortName} [${prioName(owner.priority)}] (click to toggle High boost)` : ''
                 }`
               );
             }}
             onMouseLeave={() => {
               setHoveredPiece(null);
               onHighlightFile(null);
-              setReadout('Hover wafer cells to inspect piece offset; click any cell to cycle its file priority');
+              setReadout('Hover wafer cells to inspect piece offset; click any cell to toggle High priority boost');
             }}
             onClick={async (e) => {
               const idx = pieceFromEvent(e);
               if (idx === null) return;
               const owner = files.find((f) => idx >= f.pieceRange[0] && idx <= f.pieceRange[1]);
               if (!owner) return;
-              const nextPrio = owner.priority === 0 ? 1 : owner.priority >= 6 ? 0 : 6;
+              const nextPrio = owner.priority === 0 ? 1 : owner.priority >= 6 ? 1 : 6;
               await onAction({ type: 'filePriority', fileIndex: owner.index, priority: nextPrio });
               setReadout(`Updated ${owner.shortName} priority to ${prioName(nextPrio)} via piece #${idx}`);
             }}

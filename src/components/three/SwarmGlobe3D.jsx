@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Globe from 'globe.gl';
 import * as THREE from 'three';
 import { feature } from 'topojson-client';
@@ -71,6 +71,7 @@ export function SwarmGlobe3D({
 }) {
   const containerRef = useRef(null);
   const globeRef = useRef(null);
+  const [contextGen, setContextGen] = useState(0);
 
   // Persistent object pools preserve ThreeDigest (__threeObjPoint, __threeObjArc, __threeObjRing)
   // across 1 Hz SSE updates so dash animations and radar pulse rings NEVER reset!
@@ -282,12 +283,21 @@ export function SwarmGlobe3D({
     globe.pointOfView({ lat: 23, lng: 52, altitude: 1.92 }, 0);
 
     const renderer = globe.renderer();
-    if (renderer) {
+    const dom = renderer?.domElement;
+    const onContextLost = (ev) => {
+      ev.preventDefault();
+    };
+    const onContextRestored = () => {
+      setContextGen((g) => g + 1);
+    };
+    if (renderer && dom) {
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      renderer.domElement.setAttribute(
+      dom.setAttribute(
         'aria-label',
         'Interactive globe.gl 3D planetary BitTorrent swarm map anchored on India'
       );
+      dom.addEventListener('webglcontextlost', onContextLost, false);
+      dom.addEventListener('webglcontextrestored', onContextRestored, false);
     }
 
     const controls = globe.controls();
@@ -325,12 +335,16 @@ export function SwarmGlobe3D({
     return () => {
       ro.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
+      if (dom) {
+        dom.removeEventListener('webglcontextlost', onContextLost, false);
+        dom.removeEventListener('webglcontextrestored', onContextRestored, false);
+      }
       oceanMaterial.dispose();
       globe._destructor();
       container.innerHTML = '';
       globeRef.current = null;
     };
-  }, []);
+  }, [contextGen]);
 
   // Reconcile 1 Hz telemetry into persistent globe.gl objects without resetting animations
   useEffect(() => {
@@ -491,7 +505,7 @@ export function SwarmGlobe3D({
     if (onReadoutChange && stateRef.current.lockedKey && lockedPoint) {
       onReadoutChange(formatPeerLine(lockedPoint.peer, true));
     }
-  }, [snapshot, colorMode]);
+  }, [snapshot, colorMode, contextGen]);
 
   useEffect(() => {
     if (!resetSeq || !globeRef.current) return;

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { PALETTE } from '../../lib/format';
 import { disposeThreeScene } from '../../lib/geo3d';
@@ -86,6 +86,7 @@ export function PlasmaProgress3D({
   const elapsedRef = useRef(0);
   const prevDoneRef = useRef(donePieces);
   const shockStartRef = useRef(-10);
+  const [contextGen, setContextGen] = useState(0);
 
   targetsRef.current = {
     progress: Math.max(0, Math.min(1, progress)),
@@ -113,7 +114,16 @@ export function PlasmaProgress3D({
       'aria-label',
       'GLSL liquid plasma progress bar with smooth continuous fluid motion'
     );
-    container.appendChild(renderer.domElement);
+    const dom = renderer.domElement;
+    const onContextLost = (ev) => {
+      ev.preventDefault();
+    };
+    const onContextRestored = () => {
+      setContextGen((g) => g + 1);
+    };
+    dom.addEventListener('webglcontextlost', onContextLost, false);
+    dom.addEventListener('webglcontextrestored', onContextRestored, false);
+    container.appendChild(dom);
 
     const uniforms = {
       uTime: { value: 2.0 },
@@ -177,12 +187,14 @@ export function PlasmaProgress3D({
     return () => {
       timer.disconnect();
       ro.disconnect();
+      dom.removeEventListener('webglcontextlost', onContextLost, false);
+      dom.removeEventListener('webglcontextrestored', onContextRestored, false);
       disposeThreeScene(scene, renderer);
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
+      if (dom.parentNode === container) {
+        container.removeChild(dom);
       }
     };
-  }, []);
+  }, [contextGen]);
 
   useEffect(() => {
     // Throttle shockwave ripple to at most once every 2.2s so continuous high-speed arrivals don't strobe every second

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PALETTE, formatBytes } from '../../lib/format';
@@ -31,6 +31,7 @@ export function WaferTerrain3D({
   onReadoutChange
 }) {
   const containerRef = useRef(null);
+  const [contextGen, setContextGen] = useState(0);
   const stateRef = useRef({
     pieces,
     files,
@@ -176,7 +177,7 @@ export function WaferTerrain3D({
         if (onReadoutChange) {
           onReadoutChange(
             `Piece #${idx.toLocaleString()} @ ${formatBytes(idx * pieceBytes)} · ${statusLabel}${
-              owner ? ` · ${owner.shortName} [${prioName(owner.priority)}] (click voxel to cycle)` : ''
+              owner ? ` · ${owner.shortName} [${prioName(owner.priority)}] (click voxel to toggle High boost)` : ''
             }`
           );
         }
@@ -184,7 +185,7 @@ export function WaferTerrain3D({
         renderer.domElement.style.cursor = 'grab';
         if (onHighlightFile) onHighlightFile(null);
         if (onReadoutChange) {
-          onReadoutChange('Drag to tilt 3D wafer · Scroll to zoom · Click any voxel to cycle file priority');
+          onReadoutChange('Drag to tilt 3D wafer · Scroll to zoom · Click any voxel to toggle High priority boost');
         }
       }
     };
@@ -194,7 +195,7 @@ export function WaferTerrain3D({
       cursorBox.visible = false;
       if (onHighlightFile) onHighlightFile(null);
       if (onReadoutChange) {
-        onReadoutChange('Drag to tilt 3D wafer · Scroll to zoom · Click any voxel to cycle file priority');
+        onReadoutChange('Drag to tilt 3D wafer · Scroll to zoom · Click any voxel to toggle High priority boost');
       }
     };
 
@@ -211,11 +212,19 @@ export function WaferTerrain3D({
         (f) => f.pieceRange && idx >= f.pieceRange[0] && idx <= f.pieceRange[1]
       );
       if (!owner || !onAction) return;
-      const nextPrio = owner.priority === 0 ? 1 : owner.priority >= 6 ? 0 : 6;
+      // Toggle Normal (1) <-> High (6) without ever accidentally setting destructive Skip (0)
+      const nextPrio = owner.priority === 0 ? 1 : owner.priority >= 6 ? 1 : 6;
       await onAction({ type: 'filePriority', fileIndex: owner.index, priority: nextPrio });
       if (onReadoutChange) {
         onReadoutChange(`Updated ${owner.shortName} priority to ${prioName(nextPrio)} via voxel #${idx.toLocaleString()}`);
       }
+    };
+
+    const onContextLost = (ev) => {
+      ev.preventDefault();
+    };
+    const onContextRestored = () => {
+      setContextGen((g) => g + 1);
     };
 
     const dom = renderer.domElement;
@@ -223,6 +232,8 @@ export function WaferTerrain3D({
     dom.addEventListener('pointerleave', onPointerLeave);
     dom.addEventListener('pointerdown', onPointerDown);
     dom.addEventListener('pointerup', onPointerUp);
+    dom.addEventListener('webglcontextlost', onContextLost, false);
+    dom.addEventListener('webglcontextrestored', onContextRestored, false);
 
     const ro = new ResizeObserver((entries) => {
       const cr = entries[0]?.contentRect;
@@ -292,12 +303,14 @@ export function WaferTerrain3D({
       dom.removeEventListener('pointerleave', onPointerLeave);
       dom.removeEventListener('pointerdown', onPointerDown);
       dom.removeEventListener('pointerup', onPointerUp);
+      dom.removeEventListener('webglcontextlost', onContextLost, false);
+      dom.removeEventListener('webglcontextrestored', onContextRestored, false);
       controls.dispose();
       disposeThreeScene(scene, renderer);
       if (dom.parentNode === container) container.removeChild(dom);
       stateRef.current.three = null;
     };
-  }, []);
+  }, [contextGen]);
 
   // Recompute voxel matrix ONLY when piece states, file priorities, or highlight actually change
   useEffect(() => {
@@ -406,7 +419,7 @@ export function WaferTerrain3D({
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     stateRef.current.activeIndices = activeIndices;
     stateRef.current.hlActiveSet = hlActiveSet;
-  }, [pieces, files, highlightedFileIndex]);
+  }, [pieces, files, highlightedFileIndex, contextGen]);
 
   useEffect(() => {
     if (!resetSeq || !stateRef.current.three) return;

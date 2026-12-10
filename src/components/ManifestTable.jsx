@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import NumberFlow, { continuous } from '@number-flow/react';
-import { ExternalLink, ShieldCheck, ShieldAlert, FileCode2, RefreshCw } from 'lucide-react';
+import { ExternalLink, ShieldCheck, ShieldAlert, FileCode2, RefreshCw, Zap, Crosshair, X } from 'lucide-react';
 import { formatBytes, SPRING_SNAPPY } from '../lib/format';
 
 const PRIO_LEVELS = [
@@ -26,7 +26,9 @@ export function ManifestTable({
   onHighlightFile,
   onAction
 }) {
-  const [spineCaption, setSpineCaption] = useState('');
+  const [hoveredSliceIdx, setHoveredSliceIdx] = useState(null);
+  const [pinnedSliceIdx, setPinnedSliceIdx] = useState(null);
+  const rowRefs = useRef(new Map());
   const findingByIdx = useMemo(() => new Map(findings.map((f) => [f.fileIndex, f])), [findings]);
 
   const totalPayloadBytes = useMemo(
@@ -92,11 +94,24 @@ export function ManifestTable({
     return c;
   }, [fileTelemetry]);
 
+  const inspectedIdx = hoveredSliceIdx ?? pinnedSliceIdx ?? highlightedFileIndex ?? null;
+  const inspectedFile = useMemo(
+    () => (inspectedIdx !== null ? files.find((f) => f.index === inspectedIdx) || null : null),
+    [files, inspectedIdx]
+  );
+
+  const focusFileRow = (fileIdx) => {
+    const rowEl = rowRefs.current.get(fileIdx);
+    if (rowEl) {
+      rowEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  };
+
   const defaultSpineText =
     files.length > 0
       ? `Proportional archive map (${files.length} files, ${formatBytes(totalPayloadBytes)}) · ${activeFilesCount} archive${
           activeFilesCount === 1 ? '' : 's'
-        } receiving live chunks — hover or click any slice`
+        } receiving live chunks — hover to inspect, click to pin & locate`
       : 'Awaiting payload manifest…';
 
   return (
@@ -128,26 +143,29 @@ export function ManifestTable({
       {files.length > 0 && (
         <div
           onMouseLeave={() => {
-            setSpineCaption('');
-            onHighlightFile(null);
+            setHoveredSliceIdx(null);
+            onHighlightFile(pinnedSliceIdx);
           }}
-          className="flex flex-col gap-1.5 rounded-xl bg-ground p-2.5"
+          className="flex flex-col gap-2 rounded-xl bg-ground p-3"
         >
           <div
             role="group"
             aria-label="Proportional multi-file archive progress spine"
-            className="flex h-[18px] w-full gap-[3px] overflow-hidden rounded-md"
+            className="flex h-[30px] w-full gap-[3px] overflow-hidden rounded-lg"
           >
             {files.map((f) => {
               const pct = Math.max(0, Math.min(1, f.progress || 0));
               const isDone = pct >= 0.999;
               const isSkip = f.priority === 0;
               const isHigh = f.priority >= 6;
-              const isHl = highlightedFileIndex === f.index;
-              const tele = fileTelemetry.get(f.index) || { activeCount: 0 };
-              const sharePct = totalPayloadBytes > 0 ? ((f.size / totalPayloadBytes) * 100).toFixed(1) : '0.0';
-              // Minimum 1.4% visual width floor so small executables remain interactive slivers
-              const weight = Math.max(totalPayloadBytes * 0.014, f.size || 1);
+              const isPinned = pinnedSliceIdx === f.index;
+              const isHl = highlightedFileIndex === f.index || isPinned;
+              const tele = fileTelemetry.get(f.index) || { activeCount: 0, buckets: [] };
+              const rawSharePct =
+                totalPayloadBytes > 0 ? (f.size / totalPayloadBytes) * 100 : 100 / Math.max(1, files.length);
+              const sharePct = rawSharePct >= 1 ? rawSharePct.toFixed(1) : rawSharePct.toFixed(2);
+              // Normalized 0..100 flex-grow weight prevents 32-bit CSS float clamping on multi-GiB files
+              const weight = Math.max(0.38, Number(rawSharePct.toFixed(3)));
 
               const fillCls = isSkip
                 ? 'bg-coral'
@@ -161,46 +179,162 @@ export function ManifestTable({
                 <button
                   key={f.index}
                   type="button"
-                  style={{ flexGrow: weight }}
-                  aria-label={`${f.shortName}: ${(pct * 100).toFixed(1)}% complete`}
+                  aria-pressed={isPinned}
+                  style={{ flexGrow: weight, flexBasis: 0 }}
+                  title={`${f.shortName} · ${formatBytes(f.size)} (${sharePct}%) · ${(pct * 100).toFixed(1)}% complete [${prioLabel(f.priority)}]`}
+                  aria-label={`${f.shortName}: ${(pct * 100).toFixed(1)}% complete (${sharePct}% of payload)`}
                   onMouseEnter={() => {
+                    setHoveredSliceIdx(f.index);
                     onHighlightFile(f.index);
-                    setSpineCaption(
-                      `${f.shortName} · ${formatBytes(f.size)} (${sharePct}% of payload) · ${(pct * 100).toFixed(1)}% verified${
-                        tele.activeCount > 0 ? ` · ${tele.activeCount} pieces arriving live` : ''
-                      } · [${prioLabel(f.priority)}] (click to cycle)`
-                    );
+                  }}
+                  onFocus={() => {
+                    setHoveredSliceIdx(f.index);
+                    onHighlightFile(f.index);
                   }}
                   onClick={() => {
-                    const nextPrio = f.priority === 0 ? 1 : f.priority >= 6 ? 0 : 6;
-                    onAction({ type: 'filePriority', fileIndex: f.index, priority: nextPrio });
+                    const nextPin = pinnedSliceIdx === f.index ? null : f.index;
+                    setPinnedSliceIdx(nextPin);
+                    onHighlightFile(nextPin ?? f.index);
+                    if (nextPin !== null) focusFileRow(f.index);
                   }}
-                  className={`relative h-full min-w-[6px] cursor-pointer overflow-hidden rounded-[4px] bg-raised transition-transform ${
-                    isHl ? 'ring-1 ring-ink' : ''
+                  className={`relative flex h-full min-w-[5px] basis-0 cursor-pointer items-center overflow-hidden rounded-[6px] bg-raised p-0 text-left transition-colors sm:min-w-[8px] ${
+                    isHl ? 'ring-1 ring-ink' : 'hover:bg-active'
                   }`}
                 >
+                  {/* Left-anchored clipped completion fill */}
                   <motion.div
+                    initial={false}
                     animate={{ width: `${(pct * 100).toFixed(2)}%` }}
                     transition={SPRING_SNAPPY}
-                    className={`relative h-full ${fillCls}`}
+                    className={`pointer-events-none absolute inset-y-0 left-0 overflow-hidden ${fillCls}`}
                   >
-                    {tele.activeCount > 0 && !isDone && (
+                    {tele.activeCount > 0 && !isDone && !isSkip && (
                       <motion.span
-                        initial={{ x: '-80%' }}
-                        animate={{ x: '240%' }}
-                        transition={{ repeat: Infinity, duration: 1.35, ease: 'linear' }}
+                        initial={{ x: '-100%' }}
+                        animate={{ x: '300%' }}
+                        transition={{ repeat: Infinity, duration: 1.45, ease: 'linear' }}
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-y-0 w-1/3 rounded-full bg-white/35"
+                        className="pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-white/30"
                       />
                     )}
                   </motion.div>
+
+                  {/* Crisp completion frontier cursor on in-progress archives */}
+                  {pct > 0.015 && !isDone && !isSkip && (
+                    <motion.span
+                      initial={false}
+                      animate={{ left: `${(pct * 100).toFixed(2)}%` }}
+                      transition={SPRING_SNAPPY}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-y-0 w-[2px] -translate-x-1/2 bg-ink"
+                    />
+                  )}
+
+                  {/* Inline high-contrast archive chip on major slices */}
+                  {rawSharePct >= 10 && (
+                    <span className="num pointer-events-none relative z-10 ml-1.5 hidden h-[18px] max-w-[calc(100%-12px)] items-center gap-1.5 truncate rounded bg-ground px-1.5 text-[12px] font-medium text-ink md:inline-flex">
+                      <span className="truncate">{f.shortName}</span>
+                      <span className="shrink-0 text-muted">{(pct * 100).toFixed(1)}%</span>
+                    </span>
+                  )}
+
+                  {/* Spatial 20-bucket live piece-density strip along bottom edge of major archives */}
+                  {rawSharePct >= 4.5 && tele.buckets.length > 0 && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-0 bottom-0 z-10 hidden h-[3px] gap-[1px] bg-ground px-[1px] pt-[1px] sm:flex"
+                    >
+                      {tele.buckets.map((bState, bIdx) => (
+                        <i
+                          key={bIdx}
+                          className={`flex-1 ${
+                            bState === 'active'
+                              ? 'bg-cyan'
+                              : bState === 'done'
+                                ? 'bg-lime'
+                                : bState === 'partial'
+                                  ? 'bg-amber'
+                                  : 'bg-raised'
+                          }`}
+                        />
+                      ))}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
 
-          <div className="num flex items-center justify-between gap-2 px-0.5 text-[12px] text-muted">
-            <span className="truncate">{spineCaption || defaultSpineText}</span>
+          <div className="num flex flex-wrap items-center justify-between gap-2 px-0.5 text-[12px] text-muted">
+            {inspectedFile ? (() => {
+              const pct = Math.max(0, Math.min(1, inspectedFile.progress || 0));
+              const tele = fileTelemetry.get(inspectedFile.index) || { activeCount: 0 };
+              const rawShare = totalPayloadBytes > 0 ? (inspectedFile.size / totalPayloadBytes) * 100 : 0;
+              const shareStr = rawShare >= 1 ? rawShare.toFixed(1) : rawShare.toFixed(2);
+              const isHigh = inspectedFile.priority >= 6;
+              const isDone = pct >= 0.999;
+              return (
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                  <span className="truncate text-ink">
+                    <strong className="font-medium">{inspectedFile.shortName}</strong>
+                    {' · '}
+                    {formatBytes(inspectedFile.size)} ({shareStr}% of payload) · {(pct * 100).toFixed(1)}% verified
+                    {tele.activeCount > 0 ? ` · +${tele.activeCount} pieces live` : ''}
+                    {` · [${prioLabel(inspectedFile.priority)}]`}
+                  </span>
+
+                  {pinnedSliceIdx === inspectedFile.index && (
+                    <span className="inline-flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => focusFileRow(inspectedFile.index)}
+                        className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full bg-raised px-2.5 text-[12px] font-medium text-ink hover:bg-active"
+                      >
+                        <Crosshair size={11} strokeWidth={1.75} />
+                        <span>Row</span>
+                      </button>
+
+                      {!isDone && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAction({
+                              type: 'filePriority',
+                              fileIndex: inspectedFile.index,
+                              priority: isHigh ? 1 : 6
+                            })
+                          }
+                          className={`inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12px] font-medium ${
+                            isHigh
+                              ? 'bg-pill-amber text-pill-amber-ink'
+                              : 'bg-pill-cyan text-pill-cyan-ink'
+                          }`}
+                        >
+                          <Zap size={11} strokeWidth={1.75} />
+                          <span>{isHigh ? 'High boost ON' : 'Boost to High'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        aria-label="Unpin selected archive slice"
+                        onClick={() => {
+                          setPinnedSliceIdx(null);
+                          onHighlightFile(null);
+                        }}
+                        className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full bg-raised px-2 text-[12px] text-muted hover:bg-active hover:text-ink"
+                      >
+                        <X size={11} strokeWidth={1.75} />
+                        <span>Unpin</span>
+                      </button>
+                    </span>
+                  )}
+                </div>
+              );
+            })() : (
+              <span className="truncate">{defaultSpineText}</span>
+            )}
+
             <span className="hidden shrink-0 items-center gap-3 text-faint sm:inline-flex">
               <span className="inline-flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-lime" />100%</span>
               <span className="inline-flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-amber" />High</span>
@@ -250,12 +384,16 @@ export function ManifestTable({
                 return (
                   <tr
                     key={f.index}
+                    ref={(el) => {
+                      if (el) rowRefs.current.set(f.index, el);
+                      else rowRefs.current.delete(f.index);
+                    }}
                     onMouseEnter={() => onHighlightFile(f.index)}
                     onMouseLeave={() => {
-                      if (highlightedFileIndex === f.index) onHighlightFile(null);
+                      if (highlightedFileIndex === f.index) onHighlightFile(pinnedSliceIdx);
                     }}
                     className={`border-b border-rule transition-colors last:border-b-0 ${
-                      isHighlighted ? 'bg-raised' : 'hover:bg-raised'
+                      isHighlighted || pinnedSliceIdx === f.index ? 'bg-raised' : 'hover:bg-raised'
                     }`}
                   >
                     <td className="h-[48px] max-w-[320px] truncate px-3 font-medium text-ink" title={f.name}>
@@ -286,23 +424,25 @@ export function ManifestTable({
                         <div className="flex w-[112px] flex-col gap-[3px]">
                           <div className="relative h-[7px] w-full overflow-hidden rounded-full bg-ground">
                             <motion.div
+                              initial={false}
                               animate={{ width: `${(clamped * 100).toFixed(2)}%` }}
                               transition={SPRING_SNAPPY}
-                              className={`relative h-full rounded-full ${barColorCls}`}
+                              className={`pointer-events-none absolute inset-y-0 left-0 overflow-hidden rounded-full ${barColorCls}`}
                             >
                               {isHot && (
                                 <motion.span
-                                  initial={{ x: '-90%' }}
-                                  animate={{ x: '230%' }}
+                                  initial={{ x: '-100%' }}
+                                  animate={{ x: '300%' }}
                                   transition={{ repeat: Infinity, duration: 1.2, ease: 'linear' }}
                                   aria-hidden="true"
-                                  className="pointer-events-none absolute inset-y-0 w-1/3 rounded-full bg-white/45"
+                                  className="pointer-events-none absolute inset-y-0 left-0 w-1/3 rounded-full bg-white/45"
                                 />
                               )}
                             </motion.div>
 
                             {isHot && clamped > 0.02 && (
                               <motion.span
+                                initial={false}
                                 animate={{
                                   left: `${(clamped * 100).toFixed(2)}%`,
                                   opacity: [0.55, 1, 0.55]

@@ -5,13 +5,14 @@ import { renderQrToCanvas } from '../lib/qr';
 import { EASE_OUT, SPRING_SNAPPY } from '../lib/format';
 
 export function PhoneDrawer({ open, endpoints = [], onOpenMobileView }) {
+  const port = window.location.port || '4777';
   const list = endpoints.length
     ? endpoints
     : [{
         id: 'local',
         kind: 'lan',
         label: `Local (${window.location.hostname})`,
-        url: `http://${window.location.hostname}:4777/mobile`,
+        url: `${window.location.protocol}//${window.location.hostname}:${port}/mobile`,
         hint: 'Connect Wi-Fi or Ethernet LAN to expose a phone-reachable IPv4 address.'
       }];
 

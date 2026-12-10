@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PALETTE } from '../../lib/format';
@@ -127,6 +127,7 @@ function createFloorGrid(trackZs) {
 export function WaterfallChart3D({ history = [], showHotspot = false, resetSeq = 0 }) {
   const containerRef = useRef(null);
   const sceneRefs = useRef(null);
+  const [contextGen, setContextGen] = useState(0);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -153,7 +154,16 @@ export function WaterfallChart3D({ history = [], showHotspot = false, resetSeq =
       'aria-label',
       '3D 90-second throughput waterfall spectrogram'
     );
-    container.appendChild(renderer.domElement);
+    const dom = renderer.domElement;
+    const onContextLost = (ev) => {
+      ev.preventDefault();
+    };
+    const onContextRestored = () => {
+      setContextGen((g) => g + 1);
+    };
+    dom.addEventListener('webglcontextlost', onContextLost, false);
+    dom.addEventListener('webglcontextrestored', onContextRestored, false);
+    container.appendChild(dom);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -225,14 +235,16 @@ export function WaterfallChart3D({ history = [], showHotspot = false, resetSeq =
     return () => {
       timer.disconnect();
       ro.disconnect();
+      dom.removeEventListener('webglcontextlost', onContextLost, false);
+      dom.removeEventListener('webglcontextrestored', onContextRestored, false);
       controls.dispose();
       disposeThreeScene(scene, renderer);
-      if (renderer.domElement.parentNode === container) {
-        container.removeChild(renderer.domElement);
+      if (dom.parentNode === container) {
+        container.removeChild(dom);
       }
       sceneRefs.current = null;
     };
-  }, []);
+  }, [contextGen]);
 
   useEffect(() => {
     const sr = sceneRefs.current;
@@ -279,7 +291,7 @@ export function WaterfallChart3D({ history = [], showHotspot = false, resetSeq =
         tr.crestGeo.attributes.position.needsUpdate = true;
       }
     }
-  }, [history, showHotspot]);
+  }, [history, showHotspot, contextGen]);
 
   useEffect(() => {
     if (!resetSeq || !sceneRefs.current) return;
