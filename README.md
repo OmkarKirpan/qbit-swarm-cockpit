@@ -15,9 +15,10 @@ A live 3D/2D dashboard for your swarm, with payload verification and a phone rem
 [![Node.js](https://img.shields.io/node/v/qbit-swarm-cockpit?logo=nodedotjs&logoColor=white&color=5fa04e)](https://nodejs.org)
 [![qBittorrent](https://img.shields.io/badge/qBittorrent-v5%2B-2f67ba?logo=qbittorrent&logoColor=white)](https://www.qbittorrent.org)
 [![MCP server](https://img.shields.io/badge/MCP-server%20included-8a63d2)](#-mcp-server)
+[![Agent skill](https://img.shields.io/badge/Agent%20Skill-Claude%20Code%20plugin-d97757?logo=claude&logoColor=white)](#-ai-agents-skill-plugin-and-mcp)
 [![License: MIT](https://img.shields.io/github/license/OmkarKirpan/qbit-swarm-cockpit?color=blue)](LICENSE)
 
-[Install](#-install) · [Features](#-features) · [Configuration](#-configuration) · [Security](#-security) · [MCP](#-mcp-server) · [Development](#-development)
+[Install](#-install) · [Features](#-features) · [Configuration](#-configuration) · [Security](#-security) · [AI agents](#-ai-agents-skill-plugin-and-mcp) · [Development](#-development)
 
 </div>
 
@@ -120,7 +121,7 @@ Copy [`unraid/qbit-swarm-cockpit.xml`](unraid/qbit-swarm-cockpit.xml) to `/boot/
 | 🔐 **Payload verification** | `.md5` manifests checked in the background while the rest downloads, SHA-256 with VirusTotal links for executables and scripts, and free-space headroom for the target drive. |
 | 🤖 **Copilot and autopilot** | Dead-peer slot recycling, public tracker list injection (newTrackon, ngosang, XIU2 and more), and plain-language rules such as `when <file> finishes pause torrent`. |
 | 📱 **Phone companion** | A `/mobile` PWA with QR pairing over LAN or Tailscale and a screen wake lock. |
-| 🧠 **MCP server** | Lets an AI assistant read telemetry and run cockpit commands. |
+| 🧠 **AI agents** | An Agent Skill, a Claude Code plugin and an MCP server let assistants check progress, diagnose slow downloads and set rules for you. |
 | 🪟 **Windows extras** | Dual-link bandwidth bonding through `net-merge` with a hotspot data cap, and Authenticode signature checks. Skipped automatically on Linux. |
 
 ## 🔧 Configuration
@@ -153,9 +154,32 @@ Everything is set with environment variables.
 - **Behind a reverse proxy** (Traefik, Caddy, Nginx Proxy Manager): pass the original `Host` header, add the hostname to `TRUSTED_HOSTS` or `PUBLIC_URL`, set `TRUST_PROXY=1`, and turn off response buffering for `/api/stream` (server-sent events). Serve it at the root of a hostname; sub-paths are not supported.
 - `GET /api/health` answers without a token for container health checks.
 
-## 🧠 MCP server
+## 🧠 AI agents: skill, plugin and MCP
 
-The package also ships `qbit-swarm-cockpit-mcp`, a dependency-free stdio MCP server that talks to a running cockpit. Tools: `get_swarm_telemetry`, `boost_trackers_and_recycle_peers`, `set_hotspot_data_cap`, `audit_torrent_executables`, `manage_peers_and_integrity` and `run_cockpit_command`.
+Let Claude, Codex or another agent answer "how long until my download finishes?" or "why is it slow?", and set rules like "pause when this file finishes". The agent asks before anything that changes downloads.
+
+### Claude Code plugin
+
+Bundles the skill and the MCP server. Claude Code asks for your cockpit URL and token on install and keeps the token in secure storage.
+
+```text
+/plugin marketplace add OmkarKirpan/qbit-swarm-cockpit
+/plugin install qbit-swarm-cockpit@qbit-swarm-cockpit
+```
+
+### Agent Skill for any agent
+
+[`skills/qbit-swarm-cockpit`](skills/qbit-swarm-cockpit/SKILL.md) follows the open [Agent Skills](https://agentskills.io) format, so it also works in OpenAI Codex and the other agents the [skills CLI](https://github.com/vercel-labs/skills) installs into:
+
+```sh
+npx skills add OmkarKirpan/qbit-swarm-cockpit
+```
+
+Set `COCKPIT_URL` and `COCKPIT_TOKEN` in the agent's environment. Without MCP, the skill drives the cockpit's HTTP API with `curl`; the full API is in [`references/api.md`](skills/qbit-swarm-cockpit/references/api.md).
+
+### MCP server
+
+The npm package also ships `qbit-swarm-cockpit-mcp`, a dependency-free stdio MCP server that talks to a running cockpit. Tools: `get_swarm_telemetry`, `boost_trackers_and_recycle_peers`, `set_hotspot_data_cap`, `audit_torrent_executables`, `manage_peers_and_integrity` and `run_cockpit_command`.
 
 ```json
 {

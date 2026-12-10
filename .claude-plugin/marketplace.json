@@ -1,0 +1,14 @@
+{
+  "name": "qbit-swarm-cockpit",
+  "owner": {
+    "name": "Omkar Kirpan",
+    "url": "https://omkarkirpan.com"
+  },
+  "plugins": [
+    {
+      "name": "qbit-swarm-cockpit",
+      "source": "./",
+      "description": "Monitor and control qBittorrent through Swarm Cockpit."
+    }
+  ]
+}
