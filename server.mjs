@@ -16,11 +16,16 @@ const gzipAsync = promisify(zlib.gzip);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 4777);
-const QBIT_BASE = (process.env.QBIT_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+// Demo mode: `qbit-swarm-cockpit --demo` or DEMO=1 runs against a built-in fake qBittorrent
+// (demo-qbit.mjs) so people can try the cockpit without connecting their real client.
+const DEMO = process.argv.includes('--demo') || /^(1|true|yes|on)$/i.test(process.env.DEMO || '');
+const demoQbit = DEMO ? await (await import('./demo-qbit.mjs')).startDemoQbit() : null;
+const QBIT_BASE = (demoQbit?.url || process.env.QBIT_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
 const QBIT_USER = process.env.QBIT_USER || 'admin';
 const QBIT_PASS = process.env.QBIT_PASS || '';
 const WIN_DEFAULT_NET_MERGE = 'C:\\Program Files\\net-merge\\net-merge.exe';
-const NET_MERGE_BIN = findNetMerge();
+// Never drive a real net-merge install from demo mode.
+const NET_MERGE_BIN = DEMO ? null : findNetMerge();
 const COCKPIT_TOKEN = process.env.COCKPIT_TOKEN || '';
 const TOKEN_DIGEST = COCKPIT_TOKEN ? tokenDigest(COCKPIT_TOKEN) : null;
 const TRUSTED_HOSTS = (process.env.TRUSTED_HOSTS || '').split(',').map(host => host.trim().toLowerCase()).filter(Boolean);
@@ -28,8 +33,11 @@ const ALLOWED_NETWORKS = parseAllowedNetworks(process.env.ALLOWED_NETWORKS);
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 // Installed from npm (npx or -g) the script lives in a package cache, so keep state in the home folder.
 const INSTALLED_AS_PACKAGE = __dirname.split(path.sep).includes('node_modules');
+// Demo state goes to a temp folder so it never mixes with a real setup.
 const DATA_DIR = path.resolve(
-  process.env.DATA_DIR || (INSTALLED_AS_PACKAGE ? path.join(os.homedir(), '.qbit-swarm-cockpit') : __dirname)
+  process.env.DATA_DIR ||
+    (DEMO ? path.join(os.tmpdir(), 'qbit-swarm-cockpit-demo')
+      : INSTALLED_AS_PACKAGE ? path.join(os.homedir(), '.qbit-swarm-cockpit') : __dirname)
 );
 const STATE_FILE = path.join(DATA_DIR, 'cockpit-state.json');
 const PATH_MAP = (process.env.PATH_MAP || '').split(';').flatMap(entry => {
@@ -1608,6 +1616,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
     latestSnapshot = {
       time: nowLocalTime(),
       netMergeAvailable: Boolean(NET_MERGE_BIN),
+      demo: DEMO,
       home: HOME_LOCATION,
       tokenRequired: Boolean(COCKPIT_TOKEN),
       autopilotEnabled,
@@ -1729,6 +1738,7 @@ async function runCollectSnapshot(shouldRecordHistory) {
     latestSnapshot = {
       time: nowLocalTime(),
       netMergeAvailable: Boolean(NET_MERGE_BIN),
+      demo: DEMO,
       home: HOME_LOCATION,
       tokenRequired: Boolean(COCKPIT_TOKEN),
       autopilotEnabled,
@@ -2679,4 +2689,5 @@ server.listen(PORT, '0.0.0.0', () => {
   if (!COCKPIT_TOKEN) console.warn('Swarm Cockpit is listening on all interfaces without COCKPIT_TOKEN.');
   const eps = getCompanionEndpoints().map(e => `${e.label}: ${e.url}`).join(' | ');
   console.log(`Swarm Cockpit v3 running on http://127.0.0.1:${PORT}${eps ? ` (${eps})` : ''}`);
+  if (DEMO) console.log('Demo mode: showing synthetic data from a built-in fake qBittorrent. Nothing touches a real client.');
 });

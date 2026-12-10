@@ -24,6 +24,10 @@ A live 3D/2D dashboard for your swarm, with payload verification and a phone rem
 
 <br>
 
+![Swarm Cockpit in action: the 3D swarm globe and voxel piece wafer, switching to 2D mode, then phone pairing](https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/docs/demo.gif)
+
+<p align="center"><sub>Recorded in demo mode. Try it yourself: <code>npx qbit-swarm-cockpit --demo</code></sub></p>
+
 ![Swarm Cockpit dashboard: 3D swarm globe, voxel piece wafer, throughput waterfall and payload manifest](https://raw.githubusercontent.com/OmkarKirpan/qbit-swarm-cockpit/main/docs/screenshots/dashboard.png)
 
 <table>
@@ -41,7 +45,19 @@ A live 3D/2D dashboard for your swarm, with payload verification and a phone rem
 
 ## 📦 Install
 
-Pick one. All three need a qBittorrent v5+ with its WebUI enabled.
+### Try it in 30 seconds (no qBittorrent needed)
+
+Demo mode runs against a built-in fake qBittorrent with a sample torrent and peers, so you can explore every view before connecting your own client:
+
+```sh
+npx qbit-swarm-cockpit --demo
+# or
+docker run --rm -p 4777:4777 -e DEMO=1 ghcr.io/omkarkirpan/qbit-swarm-cockpit
+```
+
+Then open **http://127.0.0.1:4777**. A **Demo data** badge shows in the header; nothing touches a real client.
+
+Ready for the real thing? Pick one of the options below. All of them need qBittorrent v5+ with its WebUI enabled.
 
 ### npx: one command, no install
 
@@ -154,6 +170,7 @@ Everything is set with environment variables.
 | `DATA_DIR` | `/data` in Docker, `~/.qbit-swarm-cockpit` via npm | Where `cockpit-state.json` is kept. From a git clone it defaults to the repo folder. |
 | `PUID` / `PGID` | `1000` / `1000` | Docker only: user and group the cockpit runs as. Match qBittorrent's so it can read your downloads (Unraid: `99` / `100`). |
 | `PORT` | `4777` | HTTP port. |
+| `DEMO` | Unset | `1` (or the `--demo` flag) runs against a built-in fake qBittorrent with sample data. `QBIT_*` settings are ignored, `net-merge` is never touched, and state goes to a temp folder. |
 | `TZ` | System timezone | Timezone for server timestamps. |
 | `NET_MERGE_BIN` | Auto-detected | Windows only: path to `net-merge`. When missing, the cockpit runs in single-link mode. |
 

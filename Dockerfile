@@ -11,7 +11,7 @@ FROM node:22-alpine
 WORKDIR /app
 RUN apk add --no-cache su-exec
 ENV DATA_DIR=/data PORT=4777 NODE_ENV=production PUID=1000 PGID=1000
-COPY server.mjs mcp-server.mjs package.json ./
+COPY server.mjs mcp-server.mjs demo-qbit.mjs package.json ./
 COPY --from=build /app/dist/ ./dist/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # Strip CRLF in case the script was checked out on Windows.

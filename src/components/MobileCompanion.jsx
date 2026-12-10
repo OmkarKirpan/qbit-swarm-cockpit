@@ -269,6 +269,9 @@ export function MobileCompanion({
             <rect x="12" y="12" width="9" height="9" rx="2.5" fill="#f06277" />
           </svg>
           <h1 className="whitespace-nowrap text-[16px] font-semibold tracking-[-0.02em]">Swarm Remote</h1>
+            {snapshot?.demo && (
+              <span title="Synthetic data from the built-in demo qBittorrent. Start without --demo to connect your own." className="shrink-0 rounded-full border border-amber/40 bg-amber/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-amber">Demo data</span>
+            )}
           <FlowClock timeStr={snapshot?.time || '--:--:--'} className="whitespace-nowrap text-[12px] text-faint" />
         </div>
 
