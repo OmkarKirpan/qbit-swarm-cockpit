@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { accessSync, constants, createReadStream, statSync } from 'node:fs';
@@ -25,7 +26,11 @@ const TOKEN_DIGEST = COCKPIT_TOKEN ? tokenDigest(COCKPIT_TOKEN) : null;
 const TRUSTED_HOSTS = (process.env.TRUSTED_HOSTS || '').split(',').map(host => host.trim().toLowerCase()).filter(Boolean);
 const ALLOWED_NETWORKS = parseAllowedNetworks(process.env.ALLOWED_NETWORKS);
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
-const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname);
+// Installed from npm (npx or -g) the script lives in a package cache, so keep state in the home folder.
+const INSTALLED_AS_PACKAGE = __dirname.split(path.sep).includes('node_modules');
+const DATA_DIR = path.resolve(
+  process.env.DATA_DIR || (INSTALLED_AS_PACKAGE ? path.join(os.homedir(), '.qbit-swarm-cockpit') : __dirname)
+);
 const STATE_FILE = path.join(DATA_DIR, 'cockpit-state.json');
 const PATH_MAP = (process.env.PATH_MAP || '').split(';').flatMap(entry => {
   const separator = entry.indexOf('=');

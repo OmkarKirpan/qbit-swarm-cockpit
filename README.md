@@ -70,6 +70,23 @@ You need Docker with Compose. Images are published for `linux/amd64` and `linux/
 
 **Unraid:** copy the [Unraid template](unraid/qbit-swarm-cockpit.xml) to `/boot/config/plugins/dockerMan/templates-user/`, then pick it under *Docker → Add Container → Template*.
 
+## Run with npx
+
+No Docker? With Node.js 20 or newer, run it straight from npm on Linux, macOS or Windows:
+
+```sh
+QBIT_URL=http://127.0.0.1:8080 QBIT_PASS=your-qbittorrent-password COCKPIT_TOKEN=$(openssl rand -hex 24) npx qbit-swarm-cockpit
+```
+
+On Windows PowerShell, set the variables first:
+
+```powershell
+$env:QBIT_URL = "http://127.0.0.1:8080"; $env:QBIT_PASS = "your-qbittorrent-password"; $env:COCKPIT_TOKEN = "choose-a-long-token"
+npx qbit-swarm-cockpit
+```
+
+Then open `http://127.0.0.1:4777`. The package has no runtime dependencies (the UI ships pre-built), and settings are kept in `~/.qbit-swarm-cockpit` unless you set `DATA_DIR`. To keep it installed, use `npm install -g qbit-swarm-cockpit` and run `qbit-swarm-cockpit`.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -100,15 +117,7 @@ The cockpit can add torrents, ban peers and change qBittorrent settings, so trea
 ## Windows quick start
 
 1. In qBittorrent, enable the WebUI on `127.0.0.1:18080` (or set `QBIT_URL`). Set `QBIT_USER`/`QBIT_PASS` if WebUI authentication is on.
-2. With Node.js 22 or newer:
-
-   ```powershell
-   npm ci
-   npm run build
-   npm start
-   ```
-
-3. Open `http://127.0.0.1:4777`, or double-click `start-cockpit.bat`, which builds if needed and opens the browser.
+2. Run `npx qbit-swarm-cockpit` ([see above](#run-with-npx)) and open `http://127.0.0.1:4777`. From a clone of this repository you can instead double-click `start-cockpit.bat`, which builds if needed and opens the browser.
 
 On Windows the cockpit also drives `net-merge` for dual-link bonding (Ethernet plus a phone hotspot) with a hotspot GiB cap, and checks Authenticode signatures. Both are skipped automatically on Linux.
 
@@ -120,8 +129,8 @@ On Windows the cockpit also drives `net-merge` for dual-link bonding (Ethernet p
 {
   "mcpServers": {
     "swarm-cockpit": {
-      "command": "node",
-      "args": ["/path/to/qbit-swarm-cockpit/mcp-server.mjs"],
+      "command": "npx",
+      "args": ["-y", "-p", "qbit-swarm-cockpit", "qbit-swarm-cockpit-mcp"],
       "env": {
         "COCKPIT_URL": "http://192.168.1.10:4777",
         "COCKPIT_TOKEN": "your-cockpit-token"
@@ -131,17 +140,22 @@ On Windows the cockpit also drives `net-merge` for dual-link bonding (Ethernet p
 }
 ```
 
-The script is also in the Docker image at `/app/mcp-server.mjs`.
+It also runs from a clone (`node mcp-server.mjs`) and is in the Docker image at `/app/mcp-server.mjs`.
 
 ## Development
 
 ```sh
 npm ci
-npm start      # API + SSE server on :4777
-npm run dev    # Vite dev server on :5173, proxies /api to :4777
+npm run build  # build the UI into dist/
+npm start      # API + SSE server on :4777, serving dist/
+npm run dev    # Vite dev server on :5173 with hot reload, proxies /api to :4777
 ```
 
 Stack: React 19, Vite 7, Tailwind CSS v4, Motion, Three.js, globe.gl, and a zero-dependency Node.js server (`server.mjs`). Images are built and pushed to GHCR by [the Docker workflow](.github/workflows/docker.yml): `latest` from `main`, versioned tags from `v*` tags.
+
+## Author
+
+Made by **Omkar Kirpan**, [omkarkirpan.com](https://omkarkirpan.com).
 
 ## License
 
