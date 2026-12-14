@@ -17,6 +17,8 @@ A live 3D/2D dashboard for your swarm, with payload verification and a phone rem
 [![MCP server](https://img.shields.io/badge/MCP-server%20included-8a63d2)](#-mcp-server)
 [![Agent skill](https://img.shields.io/badge/Agent%20Skill-Claude%20Code%20plugin-d97757?logo=claude&logoColor=white)](#-ai-agents-skill-plugin-and-mcp)
 [![License: MIT](https://img.shields.io/github/license/OmkarKirpan/qbit-swarm-cockpit?color=blue)](LICENSE)
+[![M8ven Score](https://m8ven.ai/badge/mcp/omkarkirpan-qbit-swarm-cockpit-jhys44?v=054bb4115cc594ee64de2a60f8c93327)](https://m8ven.ai/mcp/omkarkirpan-qbit-swarm-cockpit-jhys44?s=readme)
+
 
 [Install](#-install) · [Features](#-features) · [Configuration](#-configuration) · [Security](#-security) · [AI agents](#-ai-agents-skill-plugin-and-mcp) · [Development](#-development)
 
